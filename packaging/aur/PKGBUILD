@@ -1,0 +1,43 @@
+# Maintainer: Elyes Ghazel <elyes@elyesghazel.ch>
+# Installs halo with its udev rule, so device access works right away: no password prompt,
+# no `halo setup` needed.
+pkgname=halo-rgb
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="RGB lighting and fans for the whole PC: Corsair, NZXT, ASUS Aura, RGB RAM, and OpenRGB devices"
+arch=(x86_64 aarch64)
+url="https://github.com/elyesghazel/halo"
+license=(GPL-2.0-or-later)
+depends=(gtk4 hicolor-icon-theme)
+makedepends=(cargo)
+optdepends=('openrgb: devices halo does not drive itself, through its SDK server')
+install=halo-rgb.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "halo-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "halo-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+    cargo build --frozen --release
+}
+
+check() {
+    cd "halo-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+    cargo test --frozen --release
+}
+
+package() {
+    cd "halo-$pkgver"
+    install -Dm755 target/release/halo "$pkgdir/usr/bin/halo"
+    install -Dm644 packaging/60-halo.rules "$pkgdir/usr/lib/udev/rules.d/60-halo.rules"
+    install -Dm644 packaging/halo.conf "$pkgdir/usr/lib/modules-load.d/halo.conf"
+    install -Dm644 packaging/ch.elyesghazel.halo.desktop "$pkgdir/usr/share/applications/ch.elyesghazel.halo.desktop"
+    install -Dm644 assets/halo.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/halo.svg"
+}

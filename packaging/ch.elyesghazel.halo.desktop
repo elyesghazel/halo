@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Halo
+GenericName=RGB lighting
+Comment=Colors for your fans, cooler, strips and mainboard
+Exec=halo
+Icon=halo
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=rgb;led;lighting;fans;corsair;nzxt;aura;openrgb;
+StartupWMClass=ch.elyesghazel.halo

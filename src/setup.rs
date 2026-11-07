@@ -10,14 +10,28 @@ use crate::devices;
 pub const RULES: &str = "/etc/udev/rules.d/60-halo.rules";
 const ICON: &str = include_str!("../assets/halo.svg");
 
-/// The rule file is there and up to date.
+/// Where a distro package puts the same rule.
+pub const PACKAGED_RULES: &str = "/usr/lib/udev/rules.d/60-halo.rules";
+
+/// The rule is there and up to date: written by `halo setup`, or shipped by a package.
 pub fn access_installed() -> bool {
-    std::fs::read_to_string(RULES).is_ok_and(|s| s == devices::udev_rules())
+    [RULES, PACKAGED_RULES].iter().any(|p| std::fs::read_to_string(p).is_ok_and(|s| s == devices::udev_rules()))
 }
 
-/// An older halo wrote the rule; this one needs a newer version of it.
+/// An older halo wrote the rule; this one needs a newer version of it. (A package's rule gets
+/// updated with the package.)
 pub fn access_outdated() -> bool {
     std::path::Path::new(RULES).exists() && !access_installed()
+}
+
+/// The launcher entry, as `halo setup` writes it and packages ship it.
+pub fn desktop_entry(exe: &str) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Halo\nGenericName=RGB lighting\nComment=Colors for your fans, cooler, strips and mainboard\n\
+         Exec={exe}\nIcon=halo\nTerminal=false\nCategories=Settings;HardwareSettings;\nKeywords=rgb;led;lighting;fans;corsair;nzxt;aura;openrgb;\n\
+         StartupWMClass={id}\n",
+        id = crate::APP_ID
+    )
 }
 
 /// Writes the udev rule as root (pkexec asks for the password) and applies it right away.
@@ -83,13 +97,11 @@ const HYPR_OWN: &str = "halo-setup";
 
 /// Adds halo to the launcher (with its icon).
 pub fn install_launcher() -> Result<(), String> {
-    let exe = exec_name();
-    let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Halo\nGenericName=RGB lighting\nComment=Colors for your fans, cooler, strips and mainboard\n\
-         Exec={exe}\nIcon=halo\nTerminal=false\nCategories=Settings;HardwareSettings;\nKeywords=rgb;led;lighting;fans;corsair;nzxt;aura;openrgb;\n\
-         StartupWMClass={id}\n",
-        id = crate::APP_ID
-    );
+    // a package already put one in /usr/share
+    if std::path::Path::new("/usr/share/applications").join(format!("{}.desktop", crate::APP_ID)).exists() {
+        return Ok(());
+    }
+    let entry = desktop_entry(&exec_name());
     let apps = data().join("applications");
     let icons = data().join("icons/hicolor/scalable/apps");
     std::fs::create_dir_all(&apps).and_then(|_| std::fs::create_dir_all(&icons)).map_err(|e| e.to_string())?;
@@ -178,4 +190,14 @@ pub fn run_cli() -> i32 {
     }
     say("done. Open Halo from your launcher, or run: halo");
     0
+}
+
+#[cfg(test)]
+mod tests {
+    /// packaging/ holds copies for distro packages and the release tarball; they must match.
+    #[test]
+    fn packaged_files_match() {
+        assert_eq!(include_str!("../packaging/60-halo.rules"), crate::devices::udev_rules(), "run: cargo run -- udev-rules > packaging/60-halo.rules");
+        assert_eq!(include_str!("../packaging/ch.elyesghazel.halo.desktop"), super::desktop_entry("halo"));
+    }
 }

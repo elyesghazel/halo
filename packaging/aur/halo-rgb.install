@@ -1,0 +1,10 @@
+post_install() {
+    # RGB RAM needs i2c-dev; pacman's udev hook already reloaded the rule
+    modprobe i2c-dev 2>/dev/null || true
+    udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=i2c-dev --action=change 2>/dev/null || true
+    echo "halo: open Halo from your launcher. To start it with your desktop: Settings > Start with the desktop."
+}
+
+post_upgrade() {
+    post_install
+}
