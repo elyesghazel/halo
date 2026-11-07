@@ -1,0 +1,138 @@
+/* halo, drawn like zunder and hyprwidgets. Colors are the palette names from theme.rs. */
+
+window.halo {
+  background: @bg;
+  color: @fg;
+  font-family: "JetBrainsMono Nerd Font", "JetBrainsMono NF", "JetBrains Mono", monospace;
+  font-size: 10.5pt;
+}
+window.halo scrolledwindow, window.halo viewport { background: none; }
+/* themes that restyle every label (Catppuccin gtk.css) lose to this sheet's priority */
+label { padding: 0; margin: 0; border: none; background: none; min-height: 0; }
+
+/* ── sidebar ──────────────────────────── */
+.hl-side { border-right: 1px solid @ghost; min-width: 230px; padding: 18px 0 14px; }
+.hl-brand { padding: 0 22px 4px; }
+.hl-brand .caret { color: @accent; font-weight: bold; margin-right: 10px; }
+.hl-brand-name { color: @fg; font-weight: bold; }
+.hl-tagline { color: @faint; padding: 0 22px 18px; font-size: 9pt; }
+.hl-side-head { color: @faint; padding: 14px 22px 6px; font-size: 9pt; }
+.hl-side-foot { color: @faint; padding: 0 22px; font-size: 8.5pt; }
+
+list.hl-list { background: none; }
+list.hl-list > row { background: none; padding: 0; border-radius: 0; outline: none; }
+list.hl-list > row:hover { background: @hover; }
+list.hl-list > row:selected { background: @sel; }
+.hl-item { padding: 7px 18px 7px 18px; }
+.hl-item .marker { color: @ghost; margin-right: 8px; }
+.hl-item .glyph { color: @faint; margin-right: 12px; min-width: 16px; }
+.hl-item-title { color: @muted; }
+.hl-item-sub { color: @faint; font-size: 8.5pt; }
+row:selected .marker, row:selected .glyph { color: @accent; }
+row:selected .hl-item-title { color: @fg; font-weight: bold; }
+
+/* ── pages ────────────────────────────── */
+.hl-page { padding: 22px 32px 32px; }
+.hl-head { margin-top: 22px; }
+.hl-head:first-child { margin-top: 0; }
+.hl-title { color: @accent; font-weight: bold; }
+.hl-head separator { background: @ghost; min-height: 1px; }
+.hl-dim { color: @faint; }
+.hl-muted { color: @muted; }
+.hl-big { font-size: 14pt; font-weight: bold; color: @fg; }
+.hl-label { color: @muted; min-width: 110px; }
+
+.hl-setting { padding: 10px 0; border-bottom: 1px solid alpha(@ghost, 0.5); }
+.hl-setting-title { color: @fg; }
+.hl-help { color: @faint; font-size: 9.5pt; }
+label.ok { color: @green; font-weight: bold; }
+label.warn { color: @accent; font-weight: bold; }
+
+/* the live picture of every device */
+.hl-stage {
+  border: 1px solid @ghost;
+  border-radius: 10px;
+  padding: 18px 20px;
+  background: shade(@bg, 0.82);
+}
+.hl-devcard { padding: 4px 10px 8px 0; }
+.hl-devname { color: @muted; font-size: 9pt; }
+.hl-zonename { color: @faint; font-size: 8.5pt; }
+
+.hl-zone {
+  border: 1px solid alpha(@ghost, 0.7);
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin-top: 12px;
+}
+.hl-zone-title { color: @fg; font-weight: bold; }
+
+.hl-banner {
+  border: 1px solid @accent;
+  border-radius: 10px;
+  padding: 12px 16px;
+  margin-bottom: 18px;
+  background: alpha(@accent, 0.08);
+}
+
+/* ── effect tiles ─────────────────────── */
+window.halo button.hl-tile {
+  padding: 8px 10px 6px;
+  border-radius: 10px;
+  border: 1px solid @ghost;
+  background: none;
+  color: @muted;
+}
+window.halo button.hl-tile:hover { background: @hover; }
+window.halo button.hl-tile.selected { border-color: @accent; background: @sel; color: @fg; }
+button.hl-tile .hl-tile-name { font-size: 9.5pt; }
+button.hl-tile.selected .hl-tile-name { font-weight: bold; }
+
+window.halo button.hl-swatch {
+  padding: 2px;
+  border-radius: 999px;
+  border: 2px solid @ghost;
+}
+window.halo button.hl-swatch.small { padding: 1px; border-width: 1px; }
+window.halo button.hl-swatch.selected { border-color: @fg; }
+window.halo button.hl-chip {
+  padding: 2px 6px 2px 10px;
+  border-radius: 999px;
+  background: @hover;
+  color: @fg;
+}
+
+/* ── controls, flat like the terminal ─── */
+window.halo button {
+  background: none;
+  color: @accent;
+  border: 1px solid @ghost;
+  border-radius: 6px;
+  box-shadow: none;
+  padding: 4px 14px;
+  min-height: 0;
+}
+window.halo button:hover { background: @sel; }
+window.halo button.suggested-action { background: @accent; color: @bg; border-color: @accent; font-weight: bold; }
+window.halo button.flat { border-color: transparent; }
+window.halo button.destructive-action { color: #f38ba8; }
+
+window.halo switch { background: @ghost; border: none; border-radius: 999px; }
+window.halo switch:checked { background: @accent; }
+window.halo switch slider { background: @fg; border: none; box-shadow: none; }
+window.halo switch:checked slider { background: @bg; }
+window.halo switch image { color: transparent; }
+
+window.halo dropdown > button { background: @hover; color: @fg; min-width: 260px; }
+window.halo popover > contents { background: @bg; color: @fg; border: 1px solid @ghost; }
+window.halo popover row:selected { background: @sel; }
+window.halo dropdown label, window.halo popover label { color: @fg; }
+
+window.halo spinbutton { background: @hover; color: @fg; border: 1px solid @ghost; border-radius: 6px; box-shadow: none; }
+window.halo spinbutton button { border: none; padding: 2px 6px; }
+window.halo spinbutton text { color: @fg; }
+
+window.halo scale trough { background: @ghost; min-height: 3px; border-radius: 2px; }
+window.halo scale highlight { background: @accent; border-radius: 2px; }
+window.halo scale slider { background: @fg; border: none; box-shadow: none; min-width: 14px; min-height: 14px; border-radius: 999px; }
+window.halo scale value { color: @muted; min-width: 34px; margin-left: 6px; }

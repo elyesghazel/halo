@@ -1,0 +1,82 @@
+<p align="center">
+  <img src="assets/halo.svg" width="128" alt="halo logo">
+</p>
+
+<h1 align="center">halo</h1>
+
+<p align="center">RGB lighting for the whole PC on Linux: fans, AIO coolers, LED strips and mainboard LEDs from Corsair, NZXT and ASUS, in one window, with effects that run in sync across all of them. Inspired by <a href="https://gitlab.com/CalcProgrammer1/OpenRGB">OpenRGB</a>, in the look of <a href="https://github.com/elyesghazel/zunder">zunder</a>.</p>
+
+<p align="center"><b>Install:</b> <code>curl -fsSL https://raw.githubusercontent.com/elyesghazel/halo/main/get.sh | sh</code></p>
+
+- **Finds your devices on its own.** No drivers to pick, no config files. Plug in, open halo.
+- **One click for access.** The first time, halo asks for your password once to add a udev rule, so you can control the devices without running anything as root.
+- **Live picture of your PC.** Every fan, pump ring and strip is drawn with its LEDs, showing exactly what the real ones show.
+- **Effects in sync everywhere:** Static, Gradient, Breathing, Rainbow, Spectrum, Wave, Chase, Off. Pick colors, speed and brightness for everything at once, or give any zone its own.
+- **Say what's plugged in.** Corsair channels and ARGB headers can't tell how many LEDs hang on them, so you add your fans and strips from a list (LL120, QL120, SP120, HD120, ML PRO, LED strips, generic ARGB fans) or by count. NZXT devices report theirs.
+- **Runs in the background.** Closing the window keeps the lights going; halo starts with your desktop (GNOME, KDE, Hyprland and anything with XDG autostart).
+- **Command line** for scripts and keybinds: `halo set static ff0000`, `halo off`, `halo brightness 40`.
+
+## Supported devices
+
+| Brand | Devices |
+|---|---|
+| Corsair | Commander PRO, Lighting Node PRO, Lighting Node CORE, LS100 Lighting Kit, Obsidian 1000D |
+| NZXT | Kraken X53 / X63 / X73 (pump ring, logo, RGB header), Smart Device V2, RGB & Fan Controller, RGB Controller, HUE 2, HUE 2 Ambient |
+| ASUS | Aura mainboards (ROG / TUF / Prime, B450 to X870): the board's LEDs and its ARGB headers |
+
+halo talks to them as plain USB HID devices through `/dev/hidraw`, using the protocols OpenRGB and [liquidctl](https://github.com/liquidctl/liquidctl) documented. It runs fine next to the `corsair-cpro` and `nzxt-kraken3` kernel drivers, so your fan and temperature sensors keep working.
+
+Not yet: RAM sticks and GPUs (they sit on SMBus/I²C, which needs a kernel module and root), keyboards and mice. If you have a device you'd like supported, open an issue with `halo list` and `lsusb` output.
+
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/elyesghazel/halo/main/get.sh | sh
+```
+
+It builds halo into `~/.local/bin` and runs `halo setup`, which:
+
+- adds a udev rule (`/etc/udev/rules.d/60-halo.rules`) so the person at the computer may use the supported devices (asks for your password),
+- adds **Halo** to your app launcher,
+- starts halo in the background when you log in.
+
+On Arch it installs GTK 4 and Rust first. Elsewhere it tells you the package command. Run the same line again to update; `… | sh -s -- --uninstall` removes it (and the rule).
+
+<details>
+<summary>By hand</summary>
+
+```sh
+sudo pacman -S --needed gtk4 rust   # Arch; Debian/Ubuntu: libgtk-4-dev, Fedora: gtk4-devel
+git clone https://github.com/elyesghazel/halo
+cd halo
+cargo build --release
+install -Dm755 target/release/halo ~/.local/bin/halo
+halo setup
+```
+</details>
+
+## Using it
+
+Open **Halo** from your launcher. The first page sets the lighting for every device. Each device has its own page with its zones: add what's plugged into a Corsair channel or ARGB header (in chain order, starting at the controller), or switch on **Own lighting** to give that zone a different effect.
+
+Closing the window keeps halo running so animations keep going and Corsair controllers don't fall back to their stored effect. **Setup > Stop** quits it.
+
+```text
+halo                      open the window (starts halo if it isn't running)
+halo --background         start without a window (what login autostart runs)
+halo setup                device access, launcher entry and autostart, in one go
+halo list                 the devices halo found
+halo set <effect> [colors…] [--speed 1-100]
+                          static gradient breathing rainbow spectrum wave chase off
+halo off                  all LEDs dark
+halo brightness <0-100>
+halo quit                 stop the running halo
+```
+
+Settings live in `~/.config/halo/config.toml`. `theme` takes any zunder palette name (`graphite`, `catppuccin-mocha`, `tokyo-night`, ...) or `zunder` to follow zunder.
+
+`HALO_DEMO=1 halo` runs with pretend devices, to try it without the hardware.
+
+## License
+
+GPL-2.0-or-later, like OpenRGB, whose reverse-engineering made this possible.

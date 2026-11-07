@@ -1,0 +1,177 @@
+//! Device drivers. Each one turns "these colors on this zone" into the device's USB reports.
+//!
+//! The protocols are the ones OpenRGB and liquidctl figured out; see the notes in each file.
+
+pub mod aura;
+pub mod corsair;
+pub mod demo;
+pub mod nzxt;
+
+use std::io;
+
+use crate::color::Rgb;
+use crate::hid::{self, Node};
+
+/// How a zone is drawn in the preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// LEDs in a circle: pump ring, fan.
+    Ring,
+    /// LEDs in a row: strips, headers.
+    Strip,
+    /// A few fixed LEDs: mainboard, logo.
+    Spots,
+}
+
+#[derive(Clone, Debug)]
+pub struct ZoneInfo {
+    pub name: String,
+    pub shape: Shape,
+    /// The LED count the device reports, or a guess for headers that can't tell.
+    pub leds: usize,
+    /// The user says what's plugged in (Corsair channels, ARGB headers).
+    pub configurable: bool,
+    pub max_leds: usize,
+}
+
+pub trait Driver: Send {
+    fn name(&self) -> String;
+    fn key(&self) -> String;
+    fn detail(&self) -> String;
+    fn zones(&self) -> Vec<ZoneInfo>;
+    /// Sends colors for one zone; may wait for `commit`.
+    fn set_zone(&mut self, zone: usize, colors: &[Rgb]) -> io::Result<()>;
+    /// Makes the colors sent since the last commit show.
+    fn commit(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    /// Called about once a second, whether anything changed or not.
+    fn keepalive(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    CorsairLightingNode { channels: u8 },
+    NzxtHue2 { channels: u8 },
+    AsusAura,
+}
+
+pub struct Supported {
+    pub vid: u16,
+    pub pid: u16,
+    pub name: &'static str,
+    pub family: Family,
+    /// Only this hidraw interface (usage page), when the device has several.
+    pub usage_page: Option<u16>,
+}
+
+const fn s(vid: u16, pid: u16, name: &'static str, family: Family) -> Supported {
+    Supported { vid, pid, name, family, usage_page: None }
+}
+
+const CORSAIR: u16 = 0x1b1c;
+const NZXT: u16 = 0x1e71;
+const ASUS: u16 = 0x0b05;
+use Family::*;
+
+#[rustfmt::skip]
+pub const SUPPORTED: &[Supported] = &[
+    s(CORSAIR, 0x0c10, "Corsair Commander PRO",        CorsairLightingNode { channels: 2 }),
+    s(CORSAIR, 0x0c0b, "Corsair Lighting Node PRO",    CorsairLightingNode { channels: 2 }),
+    s(CORSAIR, 0x0c1a, "Corsair Lighting Node CORE",   CorsairLightingNode { channels: 1 }),
+    s(CORSAIR, 0x0c1e, "Corsair LS100 Lighting Kit",   CorsairLightingNode { channels: 1 }),
+    s(CORSAIR, 0x1d00, "Corsair Obsidian 1000D",       CorsairLightingNode { channels: 2 }),
+    s(NZXT,    0x2007, "NZXT Kraken X3",               NzxtHue2 { channels: 3 }),
+    s(NZXT,    0x2014, "NZXT Kraken X3 RGB",           NzxtHue2 { channels: 3 }),
+    s(NZXT,    0x2001, "NZXT Hue 2",                   NzxtHue2 { channels: 4 }),
+    s(NZXT,    0x2002, "NZXT Hue 2 Ambient",           NzxtHue2 { channels: 2 }),
+    s(NZXT,    0x2005, "NZXT Hue 2 Motherboard",       NzxtHue2 { channels: 2 }),
+    s(NZXT,    0x200b, "NZXT Hue 2 Motherboard",       NzxtHue2 { channels: 2 }),
+    s(NZXT,    0x2006, "NZXT Smart Device V2",         NzxtHue2 { channels: 2 }),
+    s(NZXT,    0x200d, "NZXT Smart Device V2",         NzxtHue2 { channels: 2 }),
+    s(NZXT,    0x200f, "NZXT Smart Device V2",         NzxtHue2 { channels: 2 }),
+    s(NZXT,    0x2009, "NZXT RGB & Fan Controller",    NzxtHue2 { channels: 2 }),
+    s(NZXT,    0x2010, "NZXT RGB & Fan Controller",    NzxtHue2 { channels: 2 }),
+    s(NZXT,    0x200e, "NZXT RGB & Fan Controller",    NzxtHue2 { channels: 2 }),
+    s(NZXT,    0x2011, "NZXT RGB & Fan Controller",    NzxtHue2 { channels: 6 }),
+    s(NZXT,    0x2019, "NZXT RGB & Fan Controller",    NzxtHue2 { channels: 6 }),
+    s(NZXT,    0x2020, "NZXT RGB & Fan Controller",    NzxtHue2 { channels: 6 }),
+    s(NZXT,    0x201f, "NZXT RGB & Fan Controller",    NzxtHue2 { channels: 6 }),
+    s(NZXT,    0x2022, "NZXT RGB & Fan Controller",    NzxtHue2 { channels: 6 }),
+    s(NZXT,    0x2012, "NZXT RGB Controller",          NzxtHue2 { channels: 3 }),
+    s(NZXT,    0x2021, "NZXT RGB Controller",          NzxtHue2 { channels: 3 }),
+    s(ASUS,    0x18f3, "ASUS Aura mainboard",          AsusAura),
+    s(ASUS,    0x1939, "ASUS Aura mainboard",          AsusAura),
+    Supported { vid: ASUS, pid: 0x19af, name: "ASUS Aura mainboard", family: AsusAura, usage_page: Some(0xff72) },
+    s(ASUS,    0x1aa6, "ASUS Aura mainboard",          AsusAura),
+    s(ASUS,    0x1bed, "ASUS Aura mainboard",          AsusAura),
+    s(ASUS,    0x1867, "ASUS Aura ARGB controller",    AsusAura),
+    s(ASUS,    0x1872, "ASUS Aura ARGB controller",    AsusAura),
+    s(ASUS,    0x18a3, "ASUS Aura ARGB controller",    AsusAura),
+    s(ASUS,    0x18a5, "ASUS Aura ARGB controller",    AsusAura),
+];
+
+pub fn supported(node: &Node) -> Option<&'static Supported> {
+    SUPPORTED
+        .iter()
+        .find(|s| s.vid == node.vid && s.pid == node.pid && s.usage_page.is_none_or(|p| p == node.usage_page))
+}
+
+/// A supported device that is plugged in but couldn't be opened.
+#[derive(Clone, Debug)]
+pub struct Blocked {
+    pub name: String,
+    pub error: String,
+    pub permission: bool,
+}
+
+/// Every supported device plugged in, one per physical device; `skip` holds keys already open.
+pub fn detect(skip: &[String]) -> (Vec<Box<dyn Driver>>, Vec<Blocked>) {
+    let mut drivers: Vec<Box<dyn Driver>> = Vec::new();
+    let mut blocked = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for node in hid::list() {
+        let Some(sup) = supported(&node) else { continue };
+        let key = node.key();
+        if seen.contains(&key) || skip.contains(&key) {
+            continue;
+        }
+        seen.push(key.clone());
+        let result: io::Result<Box<dyn Driver>> = match sup.family {
+            CorsairLightingNode { channels } => corsair::LightingNode::open(&node, sup.name, channels).map(|d| Box::new(d) as _),
+            NzxtHue2 { channels } => nzxt::Hue2::open(&node, sup.name, channels).map(|d| Box::new(d) as _),
+            AsusAura => aura::Aura::open(&node, sup.name).map(|d| Box::new(d) as _),
+        };
+        match result {
+            Ok(d) => drivers.push(d),
+            Err(e) => blocked.push(Blocked {
+                name: sup.name.to_owned(),
+                permission: e.kind() == io::ErrorKind::PermissionDenied,
+                error: e.to_string(),
+            }),
+        }
+    }
+    (drivers, blocked)
+}
+
+/// Rules that give the logged-in user access to every supported device.
+pub fn udev_rules() -> String {
+    let mut s = String::from(
+        "# halo: lets the person at the computer control these RGB devices without root.\n\
+         # Written by `halo setup`. Remove this file to take the access away again.\n",
+    );
+    let mut done: Vec<(u16, u16)> = Vec::new();
+    for d in SUPPORTED {
+        if done.contains(&(d.vid, d.pid)) {
+            continue;
+        }
+        done.push((d.vid, d.pid));
+        s += &format!(
+            "KERNEL==\"hidraw*\", ATTRS{{idVendor}}==\"{:04x}\", ATTRS{{idProduct}}==\"{:04x}\", TAG+=\"uaccess\"  # {}\n",
+            d.vid, d.pid, d.name
+        );
+    }
+    s
+}

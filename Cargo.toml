@@ -1,0 +1,26 @@
+[package]
+name = "halo"
+version = "0.1.0"
+description = "RGB lighting for your PC's fans, coolers, strips and mainboard, in one window"
+license = "GPL-2.0-or-later"
+edition = "2024"
+
+[dependencies]
+dirs = "7.0.0"
+gtk4 = { version = "0.11.5", features = ["v4_14"] }
+libc = "0.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.1.8"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.fast]
+inherits = "release"
+strip = false
+debug = "line-tables-only"
+lto = false
+codegen-units = 16

@@ -1,0 +1,1307 @@
+//! The window: a live picture of every device, the effect for all of them, each device's
+//! channels, and setup.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gtk4 as gtk;
+use gtk4::prelude::*;
+use gtk4::{gdk, gio, glib};
+
+use crate::color::Rgb;
+use crate::config::{self, Config, Part, PartKind, PRESETS, UNSET_LEDS};
+use crate::devices::{self, Shape};
+use crate::effects::{self, Effect, Lighting};
+use crate::engine::{Engine, ZoneView};
+use crate::setup;
+use crate::theme::{self, BUILTIN};
+
+const CSS: &str = include_str!("style.css");
+
+thread_local! {
+    static PALETTE: gtk::CssProvider = gtk::CssProvider::new();
+    /// Colors for drawing: ghost (empty LED), bg.
+    static INK: RefCell<(Rgb, Rgb)> = RefCell::new((Rgb(0x34, 0x34, 0x3f), Rgb(0x0e, 0x0e, 0x14)));
+    /// Everything that animates; redrawn every frame while the window is up.
+    static LIVE: RefCell<Vec<glib::WeakRef<gtk::DrawingArea>>> = const { RefCell::new(Vec::new()) };
+    static T0: Instant = Instant::now();
+}
+
+fn now() -> f64 {
+    T0.with(|t| t.elapsed().as_secs_f64())
+}
+
+fn live(area: &gtk::DrawingArea) {
+    LIVE.with(|l| l.borrow_mut().push(area.downgrade()));
+}
+
+fn repaint(cfg: &Config) {
+    let p = theme::resolved(cfg);
+    PALETTE.with(|prov| prov.load_from_string(&theme::define_colors(&p)));
+    let get = |i: usize| Rgb::parse(&p[i]).unwrap_or_default();
+    INK.with(|ink| *ink.borrow_mut() = (get(4), get(0)));
+}
+
+pub fn run(background: bool, demo: bool) -> glib::ExitCode {
+    let app = gtk::Application::builder().application_id(crate::APP_ID).build();
+    let engine: Rc<RefCell<Option<Engine>>> = Rc::default();
+    let skip_activate = Rc::new(Cell::new(background));
+
+    app.connect_startup({
+        let engine = engine.clone();
+        move |app| {
+            let e = Engine::start(demo);
+            *engine.borrow_mut() = Some(e.clone());
+            // keeps running with the window closed: the effects live here
+            std::mem::forget(app.hold());
+
+            let quit = gio::SimpleAction::new("quit", None);
+            quit.connect_activate({
+                let app = app.clone();
+                move |_, _| app.quit()
+            });
+            let reload = gio::SimpleAction::new("reload", None);
+            reload.connect_activate({
+                let e = e.clone();
+                move |_, _| e.reload()
+            });
+            app.add_action(&quit);
+            app.add_action(&reload);
+
+            let display = gdk::Display::default().expect("no display");
+            PALETTE.with(|p| gtk::style_context_add_provider_for_display(&display, p, gtk::STYLE_PROVIDER_PRIORITY_USER + 2));
+            let css = gtk::CssProvider::new();
+            css.load_from_string(CSS);
+            gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
+            repaint(&e.cfg.lock().unwrap());
+
+            // one clock for every animation
+            glib::timeout_add_local(Duration::from_millis(33), || {
+                LIVE.with(|l| {
+                    l.borrow_mut().retain(|w| match w.upgrade() {
+                        Some(a) => {
+                            if a.is_mapped() {
+                                a.queue_draw();
+                            }
+                            true
+                        }
+                        None => false,
+                    })
+                });
+                glib::ControlFlow::Continue
+            });
+
+            if !setup::autostart() && !config::path().exists() {
+                // first start: launcher entry and autostart, so it just works from now on
+                let _ = setup::install_launcher();
+                let _ = setup::set_autostart(true);
+            }
+        }
+    });
+
+    app.connect_activate({
+        let engine = engine.clone();
+        move |app| {
+            if skip_activate.replace(false) {
+                return;
+            }
+            if let Some(w) = app.windows().into_iter().next() {
+                w.present();
+                return;
+            }
+            let e = engine.borrow().clone().expect("engine");
+            build(app, e);
+        }
+    });
+
+    if app.register(gio::Cancellable::NONE).is_ok() && app.is_remote() && background {
+        // already running; nothing to do
+        return glib::ExitCode::SUCCESS;
+    }
+    app.run_with_args::<&str>(&[])
+}
+
+// ───────────────────────────── window ─────────────────────────────
+
+struct Win {
+    engine: Engine,
+    stack: gtk::Stack,
+    list: gtk::ListBox,
+    /// Page names in sidebar order.
+    pages: RefCell<Vec<String>>,
+    /// Device keys and zone counts the pages were built for.
+    signature: RefCell<String>,
+}
+
+fn build(app: &gtk::Application, engine: Engine) {
+    // HALO_WINDOW=WxH: a fixed size, for screenshots
+    let (w, h) = std::env::var("HALO_WINDOW")
+        .ok()
+        .and_then(|s| s.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
+        .unwrap_or((1040, 760));
+    let window = gtk::ApplicationWindow::builder().application(app).title("Halo").default_width(w).default_height(h).build();
+    window.add_css_class("halo");
+    window.set_hide_on_close(true);
+
+    let stack = gtk::Stack::new();
+    stack.set_transition_type(gtk::StackTransitionType::None);
+    stack.set_hexpand(true);
+    stack.set_vexpand(true);
+
+    let list = gtk::ListBox::new();
+    list.add_css_class("hl-list");
+    list.set_selection_mode(gtk::SelectionMode::Single);
+
+    let side = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    side.add_css_class("hl-side");
+    let brand = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    brand.add_css_class("hl-brand");
+    let caret = gtk::Label::new(Some("❯"));
+    caret.add_css_class("caret");
+    let name = gtk::Label::new(Some("halo"));
+    name.add_css_class("hl-brand-name");
+    brand.append(&caret);
+    brand.append(&name);
+    side.append(&brand);
+    let tag = label("RGB for the whole PC", &["hl-tagline"]);
+    side.append(&tag);
+    side.append(&list);
+    let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    spacer.set_vexpand(true);
+    side.append(&spacer);
+    side.append(&label(&format!("v{}", env!("CARGO_PKG_VERSION")), &["hl-side-foot"]));
+
+    let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    body.append(&side);
+    body.append(&stack);
+    window.set_child(Some(&body));
+
+    let win = Rc::new(Win { engine, stack, list, pages: RefCell::default(), signature: RefCell::default() });
+
+    win.list.connect_row_selected({
+        let win = win.clone();
+        move |_, row| {
+            let Some(row) = row else { return };
+            if let Some(name) = win.pages.borrow().get(row.index() as usize) {
+                if !name.is_empty() {
+                    win.stack.set_visible_child_name(name);
+                }
+            }
+        }
+    });
+
+    rebuild(&win, None);
+    // pick up devices as they appear (or get access)
+    glib::timeout_add_local(Duration::from_millis(400), {
+        let win = Rc::downgrade(&win);
+        move || {
+            let Some(win) = win.upgrade() else { return glib::ControlFlow::Break };
+            if signature(&win.engine) != *win.signature.borrow() {
+                let current = win.stack.visible_child_name().map(|s| s.to_string());
+                rebuild(&win, current);
+            }
+            glib::ControlFlow::Continue
+        }
+    });
+    window.present();
+}
+
+fn signature(e: &Engine) -> String {
+    let st = e.state.lock().unwrap();
+    let mut s = format!("{}|{}|", st.scanned, st.blocked.len());
+    for d in &st.devices {
+        s += &format!("{}:{};", d.key, d.zones.len());
+    }
+    s
+}
+
+fn rebuild(win: &Rc<Win>, keep: Option<String>) {
+    *win.signature.borrow_mut() = signature(&win.engine);
+    let (devices, blocked, scanned) = {
+        let st = win.engine.state.lock().unwrap();
+        (st.devices.clone(), st.blocked.clone(), st.scanned)
+    };
+    while let Some(c) = win.stack.first_child() {
+        win.stack.remove(&c);
+    }
+    while let Some(r) = win.list.row_at_index(0) {
+        win.list.remove(&r);
+    }
+    let mut pages = Vec::new();
+
+    let add_page = |name: &str, page: gtk::Widget| {
+        let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&page).build();
+        win.stack.add_named(&scroll, Some(name));
+    };
+
+    win.list.append(&side_row("\u{f03d8}", "All devices", None, None));
+    pages.push("all".to_owned());
+    add_page("all", all_page(win, &devices, &blocked, scanned));
+
+    let head = gtk::ListBoxRow::new();
+    head.set_selectable(false);
+    head.set_activatable(false);
+    head.set_child(Some(&label("Devices ───", &["hl-side-head"])));
+    win.list.append(&head);
+    pages.push(String::new());
+
+    for d in &devices {
+        let glyph = device_glyph(&d.name);
+        let first = d.zones.first().map(|z| z.id.clone());
+        let zones = d.zones.iter().filter(|z| z.leds > 0).count();
+        let sub = format!("{zones} zone{}", if zones == 1 { "" } else { "s" });
+        win.list.append(&side_row(glyph, &short_name(&d.name), Some(&sub), first.map(|id| (win.engine.clone(), id))));
+        let name = format!("dev:{}", d.key);
+        pages.push(name.clone());
+        add_page(&name, device_page(win, d));
+    }
+    if devices.is_empty() {
+        let none = gtk::ListBoxRow::new();
+        none.set_selectable(false);
+        none.set_child(Some(&label(if scanned { "none found yet" } else { "looking…" }, &["hl-side-foot"])));
+        win.list.append(&none);
+        pages.push(String::new());
+    }
+
+    win.list.append(&side_row("\u{f013}", "Setup", None, None));
+    pages.push("setup".to_owned());
+    add_page("setup", setup_page(win, &devices, &blocked));
+
+    *win.pages.borrow_mut() = pages;
+    let want = keep.filter(|k| win.pages.borrow().contains(k)).unwrap_or_else(|| "all".into());
+    let idx = win.pages.borrow().iter().position(|p| *p == want).unwrap_or(0);
+    win.stack.set_visible_child_name(&want);
+    win.list.select_row(win.list.row_at_index(idx as i32).as_ref());
+}
+
+fn device_glyph(name: &str) -> &'static str {
+    let n = name.to_lowercase();
+    if n.contains("kraken") {
+        "\u{f058c}"
+    } else if n.contains("asus") || n.contains("mainboard") {
+        "\u{f061a}"
+    } else {
+        "\u{f0210}"
+    }
+}
+
+fn short_name(name: &str) -> String {
+    let n = name.replace(" GAMING", "").replace(" (WI-FI)", "");
+    if n.chars().count() > 24 { n.chars().take(23).collect::<String>() + "…" } else { n }
+}
+
+fn side_row(glyph: &str, title: &str, sub: Option<&str>, dot: Option<(Engine, String)>) -> gtk::ListBoxRow {
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    b.add_css_class("hl-item");
+    b.append(&label("│", &["marker"]));
+    b.append(&label(glyph, &["glyph"]));
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    text.set_hexpand(true);
+    text.append(&label(title, &["hl-item-title"]));
+    if let Some(s) = sub {
+        text.append(&label(s, &["hl-item-sub"]));
+    }
+    b.append(&text);
+    if let Some((engine, id)) = dot {
+        // the device's current color, live
+        let a = gtk::DrawingArea::new();
+        a.set_content_width(10);
+        a.set_content_height(10);
+        a.set_valign(gtk::Align::Center);
+        a.set_draw_func(move |_, cr, w, h| {
+            let c = engine.state.lock().unwrap().frames.get(&id).and_then(|f| f.first().copied()).unwrap_or_default();
+            led(cr, w as f64 / 2.0, h as f64 / 2.0, 4.0, c, false);
+        });
+        live(&a);
+        b.append(&a);
+    }
+    let row = gtk::ListBoxRow::new();
+    row.set_child(Some(&b));
+    row
+}
+
+// ───────────────────────────── pages ─────────────────────────────
+
+fn page() -> gtk::Box {
+    let p = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    p.add_css_class("hl-page");
+    p
+}
+
+fn head(title: &str) -> gtk::Box {
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    b.add_css_class("hl-head");
+    b.append(&label(title, &["hl-title"]));
+    let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+    sep.set_hexpand(true);
+    sep.set_valign(gtk::Align::Center);
+    b.append(&sep);
+    b
+}
+
+fn label(text: &str, classes: &[&str]) -> gtk::Label {
+    let l = gtk::Label::new(Some(text));
+    l.set_xalign(0.0);
+    l.set_wrap(true);
+    for c in classes {
+        l.add_css_class(c);
+    }
+    l
+}
+
+fn all_page(win: &Rc<Win>, devices: &[crate::engine::DeviceView], blocked: &[devices::Blocked], scanned: bool) -> gtk::Widget {
+    let p = page();
+
+    if blocked.iter().any(|b| b.permission) {
+        p.append(&access_banner(win, blocked));
+    }
+
+    p.append(&head("Lighting"));
+    p.append(&label("Every device shows this, unless you give a zone its own on the device's page.", &["hl-dim"]));
+    let editor = effect_editor(
+        &win.engine,
+        |c| c.lighting.clone(),
+        |c, l| c.lighting = l,
+    );
+    p.append(&editor);
+
+    // brightness for everything
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    row.set_margin_top(10);
+    row.append(&label("Brightness", &["hl-label"]));
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
+    scale.set_hexpand(true);
+    scale.set_draw_value(true);
+    scale.set_value_pos(gtk::PositionType::Right);
+    scale.set_value(win.engine.cfg.lock().unwrap().brightness as f64);
+    scale.connect_value_changed({
+        let e = win.engine.clone();
+        move |s| {
+            let v = s.value().round() as u8;
+            e.update(|c| c.brightness = v);
+        }
+    });
+    row.append(&scale);
+    p.append(&row);
+    p.append(&head("Your PC"));
+    let stage = gtk::FlowBox::new();
+    stage.add_css_class("hl-stage");
+    stage.set_selection_mode(gtk::SelectionMode::None);
+    stage.set_max_children_per_line(4);
+    stage.set_column_spacing(18);
+    stage.set_row_spacing(14);
+    stage.set_homogeneous(false);
+    for d in devices {
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        card.add_css_class("hl-devcard");
+        card.append(&label(&short_name(&d.name), &["hl-devname"]));
+        let zones = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        for z in d.zones.iter().filter(|z| z.leds > 0) {
+            let col = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            col.append(&zone_art(&win.engine, z, 1.0));
+            col.append(&label(&z.name, &["hl-zonename"]));
+            zones.append(&col);
+        }
+        card.append(&zones);
+        stage.insert(&card, -1);
+    }
+    if devices.is_empty() {
+        let msg = if !scanned {
+            "Looking for devices…".to_owned()
+        } else if !blocked.is_empty() {
+            "Found your devices, but halo can't talk to them yet. Allow access above.".to_owned()
+        } else {
+            "No supported RGB devices found. See Setup for the list of what halo knows.".to_owned()
+        };
+        stage.insert(&label(&msg, &["hl-dim"]), -1);
+    }
+    p.append(&stage);
+
+    p.upcast()
+}
+
+fn access_banner(win: &Rc<Win>, blocked: &[devices::Blocked]) -> gtk::Widget {
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    b.add_css_class("hl-banner");
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    text.set_hexpand(true);
+    let n = blocked.iter().filter(|b| b.permission).count();
+    text.append(&label(&format!("Found {n} device{} halo isn't allowed to use yet", if n == 1 { "" } else { "s" }), &["hl-setting-title"]));
+    text.append(&label("One click: it adds a small udev rule so your user can talk to them. Asks for your password once.", &["hl-help"]));
+    b.append(&text);
+    b.append(&access_button(win));
+    b.upcast()
+}
+
+fn access_button(win: &Rc<Win>) -> gtk::Button {
+    let btn = gtk::Button::with_label("Allow access");
+    btn.add_css_class("suggested-action");
+    btn.set_valign(gtk::Align::Center);
+    btn.connect_clicked({
+        let e = win.engine.clone();
+        move |btn| {
+            btn.set_sensitive(false);
+            btn.set_label("Waiting for password…");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(setup::install_access());
+            });
+            let btn = btn.clone();
+            let e = e.clone();
+            glib::timeout_add_local(Duration::from_millis(200), move || match rx.try_recv() {
+                Ok(Ok(())) => {
+                    btn.set_label("Done");
+                    e.rescan();
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    btn.set_sensitive(true);
+                    btn.set_label(if err == "cancelled" { "Allow access" } else { "Try again" });
+                    if err != "cancelled" {
+                        btn.set_tooltip_text(Some(&err));
+                        eprintln!("halo: allow access: {err}");
+                    }
+                    glib::ControlFlow::Break
+                }
+                Err(_) => glib::ControlFlow::Continue,
+            });
+        }
+    });
+    btn
+}
+
+fn device_page(win: &Rc<Win>, d: &crate::engine::DeviceView) -> gtk::Widget {
+    let p = page();
+    p.append(&label(&d.name, &["hl-big"]));
+    if !d.detail.is_empty() {
+        p.append(&label(&d.detail, &["hl-dim"]));
+    }
+    p.append(&head("Zones"));
+    for z in &d.zones {
+        if z.leds == 0 && !z.configurable {
+            continue;
+        }
+        p.append(&zone_block(win, z));
+    }
+    p.upcast()
+}
+
+fn zone_block(win: &Rc<Win>, z: &ZoneView) -> gtk::Widget {
+    let e = &win.engine;
+    let b = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    b.add_css_class("hl-zone");
+
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    top.append(&label(&z.name, &["hl-zone-title"]));
+    let count = label("", &["hl-dim"]);
+    top.append(&count);
+    let set_count = {
+        let count = count.clone();
+        move |z: &ZoneView| {
+            let n = z.leds;
+            let what = if z.configurable && z.parts.is_empty() { format!("{n} LEDs, guessed") } else { format!("{n} LED{}", if n == 1 { "" } else { "s" }) };
+            count.set_label(&what);
+        }
+    };
+    set_count(z);
+    b.append(&top);
+    b.append(&zone_art(e, z, 1.15));
+
+    if z.configurable {
+        b.append(&parts_editor(e, z, set_count));
+    }
+
+    // own lighting or the shared one
+    let own_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let txt = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    txt.set_hexpand(true);
+    txt.append(&label("Own lighting", &["hl-setting-title"]));
+    txt.append(&label("Off: shows the same as all devices.", &["hl-help"]));
+    own_row.append(&txt);
+    let sw = gtk::Switch::new();
+    sw.set_valign(gtk::Align::Center);
+    let has_own = e.cfg.lock().unwrap().zones.get(&z.id).is_some_and(|c| c.own.is_some());
+    sw.set_active(has_own);
+    own_row.append(&sw);
+    b.append(&own_row);
+
+    let rev = gtk::Revealer::new();
+    rev.set_reveal_child(has_own);
+    let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    rev.set_child(Some(&holder));
+    let id = z.id.clone();
+    let fill = {
+        let e = e.clone();
+        let holder = holder.clone();
+        let id = id.clone();
+        move || {
+            while let Some(c) = holder.first_child() {
+                holder.remove(&c);
+            }
+            let (a, bb) = (id.clone(), id.clone());
+            holder.append(&effect_editor(
+                &e,
+                move |c| c.zones.get(&a).and_then(|z| z.own.clone()).unwrap_or_else(|| c.lighting.clone()),
+                move |c, l| c.zones.entry(bb.clone()).or_default().own = Some(l),
+            ));
+        }
+    };
+    if has_own {
+        fill();
+    }
+    sw.connect_active_notify({
+        let e = e.clone();
+        let rev = rev.clone();
+        move |sw| {
+            let on = sw.is_active();
+            e.update(|c| {
+                let shared = c.lighting.clone();
+                let zc = c.zones.entry(id.clone()).or_default();
+                zc.own = if on { Some(zc.own.clone().unwrap_or(shared)) } else { None };
+            });
+            if on {
+                fill();
+            }
+            rev.set_reveal_child(on);
+        }
+    });
+    b.append(&rev);
+    b.upcast()
+}
+
+/// "What's plugged in": fans and strips in chain order, from presets or by count.
+fn parts_editor(e: &Engine, z: &ZoneView, on_change: impl Fn(&ZoneView) + 'static) -> gtk::Widget {
+    let b = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    b.append(&label("Plugged in, starting at the controller:", &["hl-muted"]));
+    let chips = gtk::FlowBox::new();
+    chips.set_selection_mode(gtk::SelectionMode::None);
+    chips.set_max_children_per_line(6);
+    chips.set_column_spacing(6);
+    chips.set_row_spacing(6);
+    b.append(&chips);
+
+    let parts: Rc<RefCell<Vec<Part>>> = Rc::new(RefCell::new(z.parts.clone()));
+    let id = z.id.clone();
+    let max = z.max_leds;
+    let zv = Rc::new(RefCell::new(z.clone()));
+    let on_change = Rc::new(on_change);
+
+    type Redraw = Rc<RefCell<Option<Box<dyn Fn()>>>>;
+    let redraw: Redraw = Rc::default();
+    let commit = {
+        let e = e.clone();
+        let parts = parts.clone();
+        let id = id.clone();
+        let redraw = redraw.clone();
+        let zv = zv.clone();
+        let on_change = on_change.clone();
+        Rc::new(move || {
+            let list = parts.borrow().clone();
+            e.update(|c| {
+                let zc = c.zones.entry(id.clone()).or_default();
+                zc.parts = list.clone();
+            });
+            {
+                let mut z = zv.borrow_mut();
+                z.leds = if list.is_empty() { UNSET_LEDS.min(max) } else { list.iter().map(|p| p.leds as usize).sum::<usize>().min(max) };
+                z.parts = list;
+            }
+            on_change(&zv.borrow());
+            if let Some(f) = redraw.borrow().as_ref() {
+                f();
+            }
+        })
+    };
+    *redraw.borrow_mut() = Some(Box::new({
+        let chips = chips.clone();
+        let parts = parts.clone();
+        let commit = Rc::downgrade(&commit);
+        move || {
+            while let Some(c) = chips.first_child() {
+                chips.remove(&c);
+            }
+            let list = parts.borrow().clone();
+            if list.is_empty() {
+                chips.insert(&label(&format!("Nothing set yet: lighting the first {UNSET_LEDS} LEDs."), &["hl-dim"]), -1);
+            }
+            for (i, p) in list.iter().enumerate() {
+                let name = if p.label.is_empty() {
+                    format!("{} · {}", if p.kind == PartKind::Fan { "Fan" } else { "Strip" }, p.leds)
+                } else {
+                    format!("{} · {}", p.label, p.leds)
+                };
+                let chip = gtk::Button::new();
+                chip.add_css_class("hl-chip");
+                chip.set_halign(gtk::Align::Start);
+                let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                inner.append(&gtk::Label::new(Some(&name)));
+                inner.append(&label("×", &["hl-dim"]));
+                chip.set_child(Some(&inner));
+                chip.set_tooltip_text(Some("Remove"));
+                let parts = parts.clone();
+                let commit = commit.clone();
+                chip.connect_clicked(move |_| {
+                    parts.borrow_mut().remove(i);
+                    if let Some(c) = commit.upgrade() {
+                        c();
+                    }
+                });
+                chips.insert(&chip, -1);
+            }
+        }
+    }));
+    if let Some(f) = redraw.borrow().as_ref() {
+        f();
+    }
+
+    // add a preset, or a custom count
+    let add = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let mut names: Vec<String> = vec!["Add a fan or strip…".into()];
+    names.extend(PRESETS.iter().map(|p| format!("{} ({} LEDs)", p.label, p.leds)));
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let dd = gtk::DropDown::from_strings(&refs);
+    dd.connect_selected_notify({
+        let parts = parts.clone();
+        let commit = commit.clone();
+        move |dd| {
+            let i = dd.selected() as usize;
+            if i == 0 {
+                return;
+            }
+            let p = &PRESETS[i - 1];
+            let short = p.label.split(" fan").next().unwrap_or(p.label).split(" (").next().unwrap_or(p.label);
+            let short = if short.starts_with("ARGB") { String::new() } else { short.replace("Corsair ", "") };
+            parts.borrow_mut().push(Part { kind: p.kind, leds: p.leds, label: short });
+            commit();
+            dd.set_selected(0);
+        }
+    });
+    add.append(&dd);
+    add.append(&label("or", &["hl-dim"]));
+    let spin = gtk::SpinButton::with_range(1.0, max as f64, 1.0);
+    spin.set_value(16.0);
+    add.append(&spin);
+    let fan = gtk::Button::with_label("+ fan");
+    let strip = gtk::Button::with_label("+ strip");
+    for (btn, kind) in [(&fan, PartKind::Fan), (&strip, PartKind::Strip)] {
+        let parts = parts.clone();
+        let commit = commit.clone();
+        let spin = spin.clone();
+        btn.connect_clicked(move |_| {
+            parts.borrow_mut().push(Part { kind, leds: spin.value() as u16, label: String::new() });
+            commit();
+        });
+    }
+    add.append(&fan);
+    add.append(&strip);
+    b.append(&add);
+    b.upcast()
+}
+
+fn setup_page(win: &Rc<Win>, devices: &[crate::engine::DeviceView], blocked: &[devices::Blocked]) -> gtk::Widget {
+    let p = page();
+    let e = &win.engine;
+
+    p.append(&head("Device access"));
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    row.add_css_class("hl-setting");
+    let txt = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    txt.set_hexpand(true);
+    let need = blocked.iter().filter(|b| b.permission).count();
+    let (status, class) = if need > 0 {
+        (format!("{need} device{} waiting for access", if need == 1 { "" } else { "s" }), "warn")
+    } else if setup::access_installed() || !devices.is_empty() {
+        ("Ready".to_owned(), "ok")
+    } else {
+        ("Not set up yet".to_owned(), "warn")
+    };
+    txt.append(&label(&status, &[class]));
+    txt.append(&label(
+        &format!("halo talks to the devices over USB. A udev rule ({}) lets the person at the computer do that without root.", setup::RULES),
+        &["hl-help"],
+    ));
+    row.append(&txt);
+    if need > 0 {
+        row.append(&access_button(win));
+    }
+    p.append(&row);
+
+    for d in devices {
+        let r = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        r.add_css_class("hl-setting");
+        r.append(&label("●", &["ok"]));
+        let t = label(&d.name, &["hl-setting-title"]);
+        t.set_hexpand(true);
+        r.append(&t);
+        r.append(&label(&d.detail, &["hl-dim"]));
+        p.append(&r);
+    }
+    for b in blocked {
+        let r = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        r.add_css_class("hl-setting");
+        r.append(&label("●", &["warn"]));
+        let t = label(&b.name, &["hl-setting-title"]);
+        t.set_hexpand(true);
+        r.append(&t);
+        r.append(&label(if b.permission { "no access yet" } else { &b.error }, &["hl-dim"]));
+        p.append(&r);
+    }
+    if let Some(err) = e.state.lock().unwrap().last_error.clone() {
+        p.append(&label(&format!("Last problem: {err}"), &["hl-help"]));
+    }
+
+    p.append(&head("Running"));
+    let auto = setting_switch("Start with the desktop", "Runs in the background from login, so the lights are right without opening this window.", setup::autostart(), |on| {
+        if let Err(e) = setup::set_autostart(on) {
+            eprintln!("halo: autostart: {e}");
+        }
+    });
+    p.append(&auto);
+    let stop = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    stop.add_css_class("hl-setting");
+    let txt = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    txt.set_hexpand(true);
+    txt.append(&label("Stop halo", &["hl-setting-title"]));
+    txt.append(&label("Closing the window keeps the lights going. This stops it; the devices go back to their own effects.", &["hl-help"]));
+    stop.append(&txt);
+    let btn = gtk::Button::with_label("Stop");
+    btn.add_css_class("destructive-action");
+    btn.set_valign(gtk::Align::Center);
+    btn.set_action_name(Some("app.quit"));
+    stop.append(&btn);
+    p.append(&stop);
+
+    p.append(&head("Look"));
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    row.add_css_class("hl-setting");
+    let txt = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    txt.set_hexpand(true);
+    txt.append(&label("Theme", &["hl-setting-title"]));
+    let zname = theme::zunder_theme_name();
+    txt.append(&label(
+        &match &zname {
+            Some(n) => format!("zunder's palettes. \"Follow zunder\" uses {n}."),
+            None => "zunder's palettes.".to_owned(),
+        },
+        &["hl-help"],
+    ));
+    row.append(&txt);
+    let mut names = vec!["zunder".to_owned()];
+    names.extend(BUILTIN.iter().map(|t| t.name.to_owned()));
+    let shown: Vec<String> = names.iter().map(|n| if n == "zunder" { "Follow zunder".into() } else { n.clone() }).collect();
+    let refs: Vec<&str> = shown.iter().map(String::as_str).collect();
+    let dd = gtk::DropDown::from_strings(&refs);
+    dd.set_valign(gtk::Align::Center);
+    let cur = e.cfg.lock().unwrap().theme.clone();
+    dd.set_selected(names.iter().position(|n| *n == cur).unwrap_or(0) as u32);
+    dd.connect_selected_notify({
+        let e = e.clone();
+        move |dd| {
+            let name = names[dd.selected() as usize].clone();
+            e.update(|c| c.theme = name);
+            repaint(&e.cfg.lock().unwrap());
+        }
+    });
+    row.append(&dd);
+    p.append(&row);
+
+    p.append(&head("Supported"));
+    let mut seen = Vec::new();
+    for s in devices::SUPPORTED {
+        if !seen.contains(&s.name) {
+            seen.push(s.name);
+        }
+    }
+    p.append(&label(&seen.join(" · "), &["hl-help"]));
+    p.append(&label(&format!("Config: {}", config::path().display()), &["hl-help"]));
+    p.upcast()
+}
+
+fn setting_switch(title: &str, help: &str, on: bool, f: impl Fn(bool) + 'static) -> gtk::Widget {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    row.add_css_class("hl-setting");
+    let txt = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    txt.set_hexpand(true);
+    txt.append(&label(title, &["hl-setting-title"]));
+    txt.append(&label(help, &["hl-help"]));
+    row.append(&txt);
+    let sw = gtk::Switch::new();
+    sw.set_active(on);
+    sw.set_valign(gtk::Align::Center);
+    sw.connect_active_notify(move |s| f(s.is_active()));
+    row.append(&sw);
+    row.upcast()
+}
+
+// ───────────────────────────── effect editor ─────────────────────────────
+
+const QUICK: &[&str] = &[
+    "#ffffff", "#f38ba8", "#fab387", "#f9e2af", "#a6e3a1", "#94e2d5", "#89dceb", "#89b4fa", "#b4befe", "#cba6f7", "#f5c2e7", "#ff0000", "#00ff00", "#0000ff",
+];
+
+/// Effect tiles, colors and speed for one `Lighting` in the config.
+fn effect_editor(e: &Engine, get: impl Fn(&Config) -> Lighting + 'static, set: impl Fn(&mut Config, Lighting) + 'static) -> gtk::Widget {
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    root.set_margin_top(10);
+    let state = Rc::new(RefCell::new(get(&e.cfg.lock().unwrap())));
+    let slot = Rc::new(Cell::new(0usize));
+    let set = Rc::new(set);
+
+    // effect tiles, each one a small live preview
+    let tiles = gtk::FlowBox::new();
+    tiles.set_selection_mode(gtk::SelectionMode::None);
+    tiles.set_max_children_per_line(8);
+    tiles.set_min_children_per_line(4);
+    tiles.set_column_spacing(8);
+    tiles.set_row_spacing(8);
+    tiles.set_homogeneous(true);
+    root.append(&tiles);
+
+    let help = label("", &["hl-dim"]);
+    root.append(&help);
+
+    let colors_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    colors_row.append(&label("Colors", &["hl-label"]));
+    let swatches = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    colors_row.append(&swatches);
+    let quick = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+    quick.set_margin_start(18);
+    quick.set_valign(gtk::Align::Center);
+    colors_row.append(&quick);
+    root.append(&colors_row);
+
+    let speed_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    speed_row.append(&label("Speed", &["hl-label"]));
+    let speed = gtk::Scale::with_range(gtk::Orientation::Horizontal, 1.0, 100.0, 1.0);
+    speed.set_hexpand(true);
+    speed.set_draw_value(true);
+    speed.set_value_pos(gtk::PositionType::Right);
+    speed.set_value(state.borrow().speed as f64);
+    speed_row.append(&speed);
+    root.append(&speed_row);
+
+    let save = {
+        let e = e.clone();
+        let state = state.clone();
+        let set = set.clone();
+        Rc::new(move || {
+            let l = state.borrow().clone();
+            e.update(|c| set(c, l));
+        })
+    };
+
+    type Refresh = Rc<RefCell<Option<Box<dyn Fn()>>>>;
+    let refresh: Refresh = Rc::default();
+    let mut buttons: Vec<(Effect, gtk::Button)> = Vec::new();
+    for m in effects::ALL {
+        let btn = gtk::Button::new();
+        btn.add_css_class("hl-tile");
+        let inner = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let a = gtk::DrawingArea::new();
+        a.set_content_width(96);
+        a.set_content_height(14);
+        let st = state.clone();
+        let effect = m.effect;
+        a.set_draw_func(move |_, cr, w, h| {
+            let mut l = st.borrow().clone();
+            l.effect = effect;
+            let n = 10;
+            let pos: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
+            let mut out = Vec::new();
+            l.render(now(), &pos, &mut out);
+            let step = w as f64 / n as f64;
+            for (i, c) in out.iter().enumerate() {
+                led(cr, step * (i as f64 + 0.5), h as f64 / 2.0, 3.6, *c, true);
+            }
+        });
+        live(&a);
+        inner.append(&a);
+        let name = gtk::Label::new(Some(m.name));
+        name.add_css_class("hl-tile-name");
+        inner.append(&name);
+        btn.set_child(Some(&inner));
+        btn.set_tooltip_text(Some(m.help));
+        btn.connect_clicked({
+            let state = state.clone();
+            let save = save.clone();
+            let refresh = refresh.clone();
+            move |_| {
+                state.borrow_mut().effect = effect;
+                save();
+                if let Some(f) = refresh.borrow().as_ref() {
+                    f();
+                }
+            }
+        });
+        tiles.insert(&btn, -1);
+        buttons.push((m.effect, btn));
+    }
+
+    for hex in QUICK {
+        let c = Rgb::parse(hex).unwrap();
+        let b = swatch(c, true);
+        b.set_tooltip_text(Some(hex));
+        let state = state.clone();
+        let slot = slot.clone();
+        let save = save.clone();
+        let refresh = refresh.clone();
+        b.connect_clicked(move |_| {
+            {
+                let mut s = state.borrow_mut();
+                let pal = s.palette();
+                s.colors = pal;
+                let i = slot.get().min(s.colors.len().saturating_sub(1));
+                if s.colors.is_empty() {
+                    s.colors.push(c);
+                } else {
+                    s.colors[i] = c;
+                }
+            }
+            save();
+            if let Some(f) = refresh.borrow().as_ref() {
+                f();
+            }
+        });
+        quick.append(&b);
+    }
+
+    speed.connect_value_changed({
+        let state = state.clone();
+        let save = save.clone();
+        move |s| {
+            state.borrow_mut().speed = s.value().round() as u8;
+            save();
+        }
+    });
+
+    *refresh.borrow_mut() = Some(Box::new({
+        let state = state.clone();
+        let refresh = Rc::downgrade(&refresh);
+        let save = save.clone();
+        move || {
+            let l = state.borrow().clone();
+            let m = effects::meta(l.effect);
+            for (eff, b) in &buttons {
+                if *eff == l.effect {
+                    b.add_css_class("selected");
+                } else {
+                    b.remove_css_class("selected");
+                }
+            }
+            help.set_label(m.help);
+            colors_row.set_visible(m.colors.1 > 0);
+            speed_row.set_visible(m.speed);
+
+            while let Some(c) = swatches.first_child() {
+                swatches.remove(&c);
+            }
+            let pal = l.palette();
+            if slot.get() >= pal.len() {
+                slot.set(0);
+            }
+            for (i, c) in pal.iter().enumerate() {
+                let b = swatch(*c, false);
+                if i == slot.get() && pal.len() > 1 {
+                    b.add_css_class("selected");
+                }
+                b.set_tooltip_text(Some("Click to pick a color"));
+                let (state, slot, save, refresh) = (state.clone(), slot.clone(), save.clone(), refresh.clone());
+                let c = *c;
+                b.connect_clicked(move |b| {
+                    slot.set(i);
+                    let dialog = gtk::ColorDialog::builder().with_alpha(false).title("Color").build();
+                    let parent = b.root().and_downcast::<gtk::Window>();
+                    let rgba = gdk::RGBA::new(c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0, 1.0);
+                    let (state, save, refresh2) = (state.clone(), save.clone(), refresh.clone());
+                    dialog.choose_rgba(parent.as_ref(), Some(&rgba), gio::Cancellable::NONE, move |res| {
+                        let refresh = refresh2;
+                        if let Ok(v) = res {
+                            let picked = Rgb::from_f(v.red() as f64, v.green() as f64, v.blue() as f64);
+                            {
+                                let mut s = state.borrow_mut();
+                                let pal = s.palette();
+                                s.colors = pal;
+                                if i < s.colors.len() {
+                                    s.colors[i] = picked;
+                                }
+                            }
+                            save();
+                        }
+                        if let Some(f) = refresh.upgrade() {
+                            if let Some(f) = f.borrow().as_ref() {
+                                f();
+                            }
+                        }
+                    });
+                    if let Some(f) = refresh.upgrade() {
+                        if let Some(f) = f.borrow().as_ref() {
+                            f();
+                        }
+                    }
+                });
+                swatches.append(&b);
+            }
+            if pal.len() < m.colors.1 {
+                let add = gtk::Button::with_label("+");
+                add.set_tooltip_text(Some("Add a color"));
+                let (state, save, refresh, slot) = (state.clone(), save.clone(), refresh.clone(), slot.clone());
+                add.connect_clicked(move |_| {
+                    {
+                        let mut s = state.borrow_mut();
+                        let mut pal = s.palette();
+                        let next = Rgb::hsv(pal.len() as f64 * 0.17 + 0.6, 0.35, 1.0);
+                        pal.push(next);
+                        slot.set(pal.len() - 1);
+                        s.colors = pal;
+                    }
+                    save();
+                    if let Some(f) = refresh.upgrade() {
+                        if let Some(f) = f.borrow().as_ref() {
+                            f();
+                        }
+                    }
+                });
+                swatches.append(&add);
+            }
+            if pal.len() > m.colors.0.max(1) {
+                let rm = gtk::Button::with_label("−");
+                rm.set_tooltip_text(Some("Remove the selected color"));
+                let (state, save, refresh, slot) = (state.clone(), save.clone(), refresh.clone(), slot.clone());
+                rm.connect_clicked(move |_| {
+                    {
+                        let mut s = state.borrow_mut();
+                        let mut pal = s.palette();
+                        let i = slot.get().min(pal.len() - 1);
+                        pal.remove(i);
+                        slot.set(i.saturating_sub(1));
+                        s.colors = pal;
+                    }
+                    save();
+                    if let Some(f) = refresh.upgrade() {
+                        if let Some(f) = f.borrow().as_ref() {
+                            f();
+                        }
+                    }
+                });
+                swatches.append(&rm);
+            }
+        }
+    }));
+    if let Some(f) = refresh.borrow().as_ref() {
+        f();
+    }
+    root.upcast()
+}
+
+fn swatch(c: Rgb, small: bool) -> gtk::Button {
+    let b = gtk::Button::new();
+    b.add_css_class("hl-swatch");
+    if small {
+        b.add_css_class("small");
+    }
+    let a = gtk::DrawingArea::new();
+    a.set_draw_func(move |_, cr, w, h| {
+        let (r, g, bl) = c.f();
+        cr.set_source_rgb(r, g, bl);
+        let rad = (w.min(h) as f64) / 2.0;
+        cr.arc(w as f64 / 2.0, h as f64 / 2.0, rad, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+    });
+    let d = if small { 16 } else { 22 };
+    a.set_content_width(d);
+    a.set_content_height(d);
+    b.set_child(Some(&a));
+    b.set_halign(gtk::Align::Center);
+    b.set_valign(gtk::Align::Center);
+    b
+}
+
+// ───────────────────────────── drawing ─────────────────────────────
+
+/// One LED: a soft glow and a bright core. `dim_empty` draws black LEDs as an empty ring.
+fn led(cr: &gtk::cairo::Context, x: f64, y: f64, r: f64, c: Rgb, dim_empty: bool) {
+    let (ghost, _) = INK.with(|i| *i.borrow());
+    let (cr_, cg, cb) = c.f();
+    let lum = cr_.max(cg).max(cb);
+    if lum < 0.03 {
+        let (gr, gg, gb) = ghost.f();
+        cr.set_source_rgb(gr, gg, gb);
+        cr.set_line_width(1.0);
+        cr.arc(x, y, r * 0.8, 0.0, std::f64::consts::TAU);
+        let _ = if dim_empty { cr.stroke() } else { cr.fill() };
+        return;
+    }
+    let glow = gtk::cairo::RadialGradient::new(x, y, r * 0.4, x, y, r * 2.6);
+    glow.add_color_stop_rgba(0.0, cr_, cg, cb, 0.55 * lum);
+    glow.add_color_stop_rgba(1.0, cr_, cg, cb, 0.0);
+    let _ = cr.set_source(&glow);
+    cr.arc(x, y, r * 2.6, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+    // a touch of white in the middle, like a real diode
+    let core = c.mix(Rgb(255, 255, 255), 0.25 * lum);
+    let (r2, g2, b2) = core.f();
+    cr.set_source_rgb(r2, g2, b2);
+    cr.arc(x, y, r, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+}
+
+#[derive(Clone, Copy)]
+enum Group {
+    Ring { leds: usize, big: bool },
+    Line(usize),
+    Spots(usize),
+}
+
+const PER_LINE: usize = 20;
+const STEP: f64 = 13.0;
+
+impl Group {
+    fn size(self, k: f64) -> (f64, f64) {
+        match self {
+            Group::Ring { big, .. } => {
+                let d = if big { 104.0 } else { 74.0 } * k;
+                (d, d)
+            }
+            Group::Line(n) => {
+                let cols = n.clamp(1, PER_LINE) as f64;
+                let rows = n.div_ceil(PER_LINE).max(1) as f64;
+                (cols * STEP * k + 6.0, rows * STEP * k + 6.0)
+            }
+            Group::Spots(n) => (n.max(1) as f64 * 26.0 * k, 30.0 * k),
+        }
+    }
+
+    fn leds(self) -> usize {
+        match self {
+            Group::Ring { leds, .. } => leds,
+            Group::Line(n) | Group::Spots(n) => n,
+        }
+    }
+}
+
+fn groups(z: &ZoneView) -> Vec<Group> {
+    if z.configurable && !z.parts.is_empty() {
+        let mut left = z.leds;
+        let mut out = Vec::new();
+        for p in &z.parts {
+            let n = (p.leds as usize).min(left);
+            left -= n;
+            if n == 0 {
+                break;
+            }
+            out.push(match p.kind {
+                PartKind::Fan => Group::Ring { leds: n, big: false },
+                PartKind::Strip => Group::Line(n),
+            });
+        }
+        return out;
+    }
+    match z.shape {
+        Shape::Ring => vec![Group::Ring { leds: z.leds, big: true }],
+        Shape::Spots => vec![Group::Spots(z.leds)],
+        Shape::Strip => vec![Group::Line(z.leds)],
+    }
+}
+
+const GAP: f64 = 14.0;
+const MAX_W: f64 = 560.0;
+
+/// Where each group goes, wrapping onto new rows; and the total size.
+fn place(gs: &[Group], k: f64) -> (Vec<(f64, f64)>, f64, f64) {
+    let (mut x, mut y, mut row_h, mut w) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut at = Vec::new();
+    for g in gs {
+        let (gw, gh) = g.size(k);
+        if x > 0.0 && x + gw > MAX_W {
+            x = 0.0;
+            y += row_h + GAP;
+            row_h = 0.0;
+        }
+        at.push((x, y));
+        x += gw + GAP;
+        w = w.max(x - GAP);
+        row_h = row_h.max(gh);
+    }
+    (at, w.max(1.0), (y + row_h).max(1.0))
+}
+
+/// A live drawing of a zone: fans as rings, strips as rows of LEDs, mainboard LEDs as spots.
+fn zone_art(e: &Engine, z: &ZoneView, k: f64) -> gtk::DrawingArea {
+    let a = gtk::DrawingArea::new();
+    a.set_halign(gtk::Align::Start);
+    let id = z.id.clone();
+    let state = e.state.clone();
+    let size = Rc::new(Cell::new((0, 0)));
+    let resize = {
+        let a = a.downgrade();
+        let size = size.clone();
+        move |w: f64, h: f64| {
+            let s = (w.ceil() as i32, h.ceil() as i32);
+            if size.get() != s {
+                size.set(s);
+                if let Some(a) = a.upgrade() {
+                    let (a, s) = (a.clone(), s);
+                    glib::idle_add_local_once(move || {
+                        a.set_content_width(s.0);
+                        a.set_content_height(s.1);
+                    });
+                }
+            }
+        }
+    };
+    let (_, w0, h0) = place(&groups(z), k);
+    a.set_content_width(w0.ceil() as i32);
+    a.set_content_height(h0.ceil() as i32);
+    size.set((w0.ceil() as i32, h0.ceil() as i32));
+
+    a.set_draw_func(move |_, cr, _, _| {
+        let (zone, colors) = {
+            let st = state.lock().unwrap();
+            let zone = st.devices.iter().flat_map(|d| d.zones.iter()).find(|z| z.id == id).cloned();
+            (zone, st.frames.get(&id).cloned().unwrap_or_default())
+        };
+        let Some(zone) = zone else { return };
+        let gs = groups(&zone);
+        let (at, w, h) = place(&gs, k);
+        resize(w, h);
+        let mut i = 0;
+        for (g, (x, y)) in gs.iter().zip(at) {
+            let n = g.leds();
+            let col = |j: usize| colors.get(i + j).copied().unwrap_or_default();
+            match *g {
+                Group::Ring { leds, big } => {
+                    let (gw, _) = g.size(k);
+                    let (cx, cy) = (x + gw / 2.0, y + gw / 2.0);
+                    let r = gw / 2.0 - 9.0 * k;
+                    let (ghost, _) = INK.with(|i| *i.borrow());
+                    let (gr, gg, gb) = ghost.f();
+                    // the fan frame and hub
+                    cr.set_source_rgba(gr, gg, gb, 0.9);
+                    cr.set_line_width(1.0);
+                    cr.arc(cx, cy, r * 0.42, 0.0, std::f64::consts::TAU);
+                    let _ = cr.stroke();
+                    let dot = if big { 4.2 } else if leds > 20 { 2.4 } else { 3.2 } * k;
+                    for j in 0..leds {
+                        let ang = -std::f64::consts::FRAC_PI_2 + j as f64 / leds as f64 * std::f64::consts::TAU;
+                        led(cr, cx + r * ang.cos(), cy + r * ang.sin(), dot, col(j), false);
+                    }
+                }
+                Group::Line(n) => {
+                    for j in 0..n {
+                        let (cx, cy) = (x + 3.0 + STEP * k * ((j % PER_LINE) as f64 + 0.5), y + 3.0 + STEP * k * ((j / PER_LINE) as f64 + 0.5));
+                        led(cr, cx, cy, 3.4 * k, col(j), false);
+                    }
+                }
+                Group::Spots(n) => {
+                    for j in 0..n {
+                        led(cr, x + 26.0 * k * (j as f64 + 0.5), y + 15.0 * k, 6.0 * k, col(j), false);
+                    }
+                }
+            }
+            i += n;
+        }
+    });
+    live(&a);
+    a
+}

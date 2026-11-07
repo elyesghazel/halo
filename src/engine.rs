@@ -1,0 +1,292 @@
+//! The lighting thread: owns the devices, renders the effects ~30 times a second and sends
+//! whatever changed. The window only reads `State` and edits `Config`.
+
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::color::Rgb;
+use crate::config::{self, Config, Part, PartKind, UNSET_LEDS};
+use crate::devices::{self, Blocked, Driver, Shape, ZoneInfo};
+
+#[derive(Clone, Debug)]
+pub struct ZoneView {
+    pub id: String,
+    pub name: String,
+    pub shape: Shape,
+    pub leds: usize,
+    pub configurable: bool,
+    pub max_leds: usize,
+    /// What the user said is plugged in (empty: not set up, or the device knows).
+    pub parts: Vec<Part>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceView {
+    pub key: String,
+    pub name: String,
+    pub detail: String,
+    pub zones: Vec<ZoneView>,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub devices: Vec<DeviceView>,
+    pub blocked: Vec<Blocked>,
+    /// Colors being shown, by zone id, brightness applied.
+    pub frames: HashMap<String, Vec<Rgb>>,
+    /// Goes up whenever `devices` or `blocked` changes.
+    pub generation: u64,
+    pub scanned: bool,
+    pub last_error: Option<String>,
+}
+
+enum Msg {
+    Changed,
+    Rescan,
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    pub cfg: Arc<Mutex<Config>>,
+    pub state: Arc<Mutex<State>>,
+    tx: Sender<Msg>,
+}
+
+pub fn zone_id(device: &str, zone: usize) -> String {
+    format!("{device}/{zone}")
+}
+
+/// LED count and the position (0..1) of each LED for effects: around each fan, along each strip.
+pub fn layout(info: &ZoneInfo, parts: &[Part]) -> Vec<f64> {
+    let ring = |n: usize| (0..n).map(move |i| i as f64 / n as f64);
+    let line = |n: usize| (0..n).map(move |i| if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 });
+    if info.configurable && !parts.is_empty() {
+        let mut out = Vec::new();
+        for p in parts {
+            let n = p.leds as usize;
+            match p.kind {
+                PartKind::Fan => out.extend(ring(n)),
+                PartKind::Strip => out.extend(line(n)),
+            }
+        }
+        out.truncate(info.max_leds);
+        return out;
+    }
+    let n = if info.configurable { UNSET_LEDS.min(info.max_leds) } else { info.leds };
+    match info.shape {
+        Shape::Ring => ring(n).collect(),
+        _ => line(n).collect(),
+    }
+}
+
+struct Open {
+    driver: Box<dyn Driver>,
+    zones: Vec<ZoneInfo>,
+    /// What was last sent per zone, and when.
+    sent: Vec<(Vec<Rgb>, Instant)>,
+}
+
+impl Engine {
+    pub fn start(demo: bool) -> Engine {
+        let cfg = Arc::new(Mutex::new(config::load()));
+        let state = Arc::new(Mutex::new(State::default()));
+        let (tx, rx) = mpsc::channel();
+        let e = Engine { cfg, state, tx };
+        let me = e.clone();
+        std::thread::Builder::new().name("halo-lights".into()).spawn(move || me.run(rx, demo)).expect("thread");
+        e
+    }
+
+    /// Changes the config, saves it and shows the result right away.
+    pub fn update(&self, f: impl FnOnce(&mut Config)) {
+        let snapshot = {
+            let mut c = self.cfg.lock().unwrap();
+            f(&mut c);
+            c.clone()
+        };
+        if let Err(e) = config::save(&snapshot) {
+            eprintln!("halo: saving {}: {e}", config::path().display());
+        }
+        let _ = self.tx.send(Msg::Changed);
+    }
+
+    pub fn reload(&self) {
+        *self.cfg.lock().unwrap() = config::load();
+        let _ = self.tx.send(Msg::Changed);
+    }
+
+    pub fn rescan(&self) {
+        let _ = self.tx.send(Msg::Rescan);
+    }
+
+    fn run(&self, rx: Receiver<Msg>, demo: bool) {
+        let t0 = Instant::now();
+        let mut open: Vec<Open> = Vec::new();
+        let mut last_scan: Option<Instant> = None;
+        let mut last_keepalive = Instant::now();
+        let mut rescan = true;
+        let mut buf = Vec::new();
+
+        loop {
+            // find devices: at the start, when asked, and every few seconds while some are blocked
+            let blocked_any = !self.state.lock().unwrap().blocked.is_empty();
+            let due = last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(if blocked_any || open.is_empty() { 3 } else { 15 }));
+            if rescan || due {
+                rescan = false;
+                last_scan = Some(Instant::now());
+                let (found, blocked) = if demo && open.is_empty() {
+                    (devices::demo::all(), Vec::new())
+                } else if demo {
+                    (Vec::new(), Vec::new())
+                } else {
+                    let keys: Vec<String> = open.iter().map(|o| o.driver.key()).collect();
+                    devices::detect(&keys)
+                };
+                let changed = !found.is_empty() || self.state.lock().unwrap().blocked.len() != blocked.len();
+                for driver in found {
+                    let zones = driver.zones();
+                    let sent = zones.iter().map(|_| (Vec::new(), Instant::now())).collect();
+                    open.push(Open { driver, zones, sent });
+                }
+                let mut st = self.state.lock().unwrap();
+                st.blocked = blocked;
+                st.scanned = true;
+                if changed || st.devices.len() != open.len() {
+                    st.generation += 1;
+                }
+            }
+
+            let cfg = self.cfg.lock().unwrap().clone();
+            let t = t0.elapsed().as_secs_f64();
+            let k = cfg.brightness.min(100) as f64 / 100.0;
+            let mut animated = false;
+            let mut frames = HashMap::new();
+            let mut views = Vec::new();
+            let mut failed: Vec<usize> = Vec::new();
+            let keepalive = last_keepalive.elapsed() > Duration::from_secs(1);
+
+            for (di, o) in open.iter_mut().enumerate() {
+                let key = o.driver.key();
+                let mut zviews = Vec::new();
+                let mut any = false;
+                let mut err = None;
+                for (zi, info) in o.zones.iter().enumerate() {
+                    let id = zone_id(&key, zi);
+                    let zc = cfg.zones.get(&id).cloned().unwrap_or_default();
+                    let lighting = zc.own.as_ref().unwrap_or(&cfg.lighting);
+                    animated |= lighting.effect.animated();
+                    let pos = layout(info, &zc.parts);
+                    lighting.render(t, &pos, &mut buf);
+                    let colors: Vec<Rgb> = buf.iter().map(|c| c.scale(k)).collect();
+                    let (last, when) = &o.sent[zi];
+                    // resend now and then even when nothing changed: devices forget after sleep
+                    if err.is_none() && (*last != colors || when.elapsed() > Duration::from_secs(5)) && !colors.is_empty() {
+                        match o.driver.set_zone(zi, &colors) {
+                            Ok(()) => {
+                                o.sent[zi] = (colors.clone(), Instant::now());
+                                any = true;
+                            }
+                            Err(e) => err = Some(e),
+                        }
+                    }
+                    zviews.push(ZoneView {
+                        id: id.clone(),
+                        name: info.name.clone(),
+                        shape: info.shape,
+                        leds: colors.len(),
+                        configurable: info.configurable,
+                        max_leds: info.max_leds,
+                        parts: zc.parts.clone(),
+                    });
+                    frames.insert(id, colors);
+                }
+                if err.is_none() && any {
+                    err = o.driver.commit().err();
+                }
+                if err.is_none() && keepalive {
+                    err = o.driver.keepalive().err();
+                }
+                if let Some(e) = err {
+                    eprintln!("halo: {}: {e}; looking for it again", o.driver.name());
+                    self.state.lock().unwrap().last_error = Some(format!("{}: {e}", o.driver.name()));
+                    failed.push(di);
+                    continue;
+                }
+                views.push(DeviceView { key, name: o.driver.name(), detail: o.driver.detail(), zones: zviews });
+            }
+            if keepalive {
+                last_keepalive = Instant::now();
+            }
+            for di in failed.into_iter().rev() {
+                open.remove(di);
+                rescan = true;
+            }
+            {
+                let mut st = self.state.lock().unwrap();
+                let shape_changed = st.devices.len() != views.len()
+                    || st.devices.iter().zip(&views).any(|(a, b)| {
+                        a.key != b.key || a.zones.len() != b.zones.len() || a.zones.iter().zip(&b.zones).any(|(x, y)| x.leds != y.leds || x.parts != y.parts)
+                    });
+                if shape_changed {
+                    st.generation += 1;
+                }
+                st.devices = views;
+                st.frames = frames;
+            }
+
+            let wait = if animated { Duration::from_millis(33) } else { Duration::from_millis(500) };
+            match rx.recv_timeout(wait) {
+                Ok(Msg::Rescan) => rescan = true,
+                Ok(Msg::Changed) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+}
+
+/// For the command line when no window is running: shows `cfg` once and exits.
+pub fn apply_once(cfg: &Config) -> Result<usize, String> {
+    let (mut found, blocked) = devices::detect(&[]);
+    if found.is_empty() {
+        return Err(match blocked.first() {
+            Some(b) if b.permission => "no access to the devices yet; run `halo setup` once".into(),
+            Some(b) => format!("{}: {}", b.name, b.error),
+            None => "no supported devices found".into(),
+        });
+    }
+    let k = cfg.brightness.min(100) as f64 / 100.0;
+    let mut buf = Vec::new();
+    for d in found.iter_mut() {
+        let key = d.key();
+        for (zi, info) in d.zones().iter().enumerate() {
+            let zc = cfg.zones.get(&zone_id(&key, zi)).cloned().unwrap_or_default();
+            let lighting = zc.own.as_ref().unwrap_or(&cfg.lighting);
+            lighting.render(0.0, &layout(info, &zc.parts), &mut buf);
+            let colors: Vec<Rgb> = buf.iter().map(|c| c.scale(k)).collect();
+            d.set_zone(zi, &colors).map_err(|e| format!("{}: {e}", d.name()))?;
+        }
+        d.commit().map_err(|e| format!("{}: {e}", d.name()))?;
+    }
+    Ok(found.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(configurable: bool, leds: usize) -> ZoneInfo {
+        ZoneInfo { name: "z".into(), shape: Shape::Strip, leds, configurable, max_leds: 204 }
+    }
+
+    #[test]
+    fn layout_counts() {
+        assert_eq!(layout(&info(false, 8), &[]).len(), 8);
+        assert_eq!(layout(&info(true, 0), &[]).len(), UNSET_LEDS);
+        let parts = vec![Part { kind: PartKind::Fan, leds: 16, label: String::new() }; 3];
+        let pos = layout(&info(true, 0), &parts);
+        assert_eq!(pos.len(), 48);
+        assert_eq!(pos[16], 0.0);
+    }
+}
