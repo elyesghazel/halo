@@ -168,10 +168,22 @@ pub fn udev_rules() -> String {
             continue;
         }
         done.push((d.vid, d.pid));
+        // udev has no trailing comments: the name goes on its own line
         s += &format!(
-            "KERNEL==\"hidraw*\", ATTRS{{idVendor}}==\"{:04x}\", ATTRS{{idProduct}}==\"{:04x}\", TAG+=\"uaccess\"  # {}\n",
-            d.vid, d.pid, d.name
+            "# {}\nKERNEL==\"hidraw*\", ATTRS{{idVendor}}==\"{:04x}\", ATTRS{{idProduct}}==\"{:04x}\", TAG+=\"uaccess\"\n",
+            d.name, d.vid, d.pid
         );
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn udev_lines_have_no_trailing_comments() {
+        for line in super::udev_rules().lines().filter(|l| !l.starts_with('#')) {
+            assert!(!line.contains('#'), "{line}");
+            assert!(line.ends_with("TAG+=\"uaccess\""), "{line}");
+        }
+    }
 }
