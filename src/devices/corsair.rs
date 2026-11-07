@@ -9,6 +9,10 @@
 //! Fans (Commander PRO and 1000D only): `0x20` gives the six fan modes (0 = nothing plugged in),
 //! `0x21 n` a fan's rpm, `0x23 n duty` sets a fixed duty in percent. `0x10` says which of the
 //! four temperature probes are connected, `0x11 n` reads one in 1/100 °C.
+//!
+//! The firmware handles one command at a time: send the next before the answer to the last
+//! one has come and it eventually stops answering at all (only a USB reset or power cycle
+//! brings it back). So every command waits for its answer, and frames are capped at 20 a second.
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -32,6 +36,10 @@ pub struct LightingNode {
     /// Fan header numbers with something plugged in.
     fans: Vec<u8>,
     probes: Vec<u8>,
+    /// When each channel was last put into software mode.
+    software: Vec<Option<Instant>>,
+    /// Commands in a row that got no answer.
+    silent: u32,
 }
 
 impl LightingNode {
@@ -48,11 +56,14 @@ impl LightingNode {
             path: node.dev.display().to_string(),
             fans: Vec::new(),
             probes: Vec::new(),
+            software: vec![None; channels as usize],
+            silent: 0,
         };
-        if let Some(r) = me.cmd(&[0x02])? {
-            if r.len() >= 4 {
-                me.firmware = format!("firmware {}.{}.{}", r[1], r[2], r[3]);
-            }
+        match me.cmd(&[0x02])? {
+            Some(r) if r.len() >= 4 => me.firmware = format!("firmware {}.{}.{}", r[1], r[2], r[3]),
+            Some(_) => {}
+            // took the command, never answered: hung
+            None => return Err(io::Error::new(io::ErrorKind::TimedOut, "not answering")),
         }
         if name.contains("Commander") || name.contains("1000D") {
             if let Some(r) = me.cmd(&[0x20])? {
@@ -65,14 +76,23 @@ impl LightingNode {
         Ok(me)
     }
 
-    /// Sends one command and waits briefly for its answer.
+    /// Sends one command and waits for its answer (the device needs that before the next).
     fn cmd(&mut self, body: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let mut buf = vec![0u8; 1 + body.len()];
         buf[1..].copy_from_slice(body);
         // the kernel driver talks to it too; don't take its answers for ours
         self.dev.drain();
         self.dev.write(&buf, LEN)?;
-        self.dev.read(Duration::from_millis(15))
+        let r = self.dev.read(Duration::from_millis(250))?;
+        if r.is_some() {
+            self.silent = 0;
+        } else {
+            self.silent += 1;
+            if self.silent >= 5 {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "stopped answering"));
+            }
+        }
+        Ok(r)
     }
 }
 
@@ -105,7 +125,13 @@ impl Driver for LightingNode {
         if colors.is_empty() {
             return Ok(());
         }
-        self.cmd(&[0x38, ch, 0x02])?;
+        // software mode once in a while, not every frame
+        if self.software.get(zone).copied().flatten().is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+            self.cmd(&[0x38, ch, 0x02])?;
+            if let Some(s) = self.software.get_mut(zone) {
+                *s = Some(Instant::now());
+            }
+        }
         for (i, chunk) in colors.chunks(50).enumerate() {
             let start = (i * 50) as u8;
             for plane in 0..3u8 {
@@ -135,6 +161,10 @@ impl Driver for LightingNode {
 
     fn location(&self) -> String {
         self.path.clone()
+    }
+
+    fn min_interval(&self) -> Duration {
+        Duration::from_millis(50)
     }
 
     fn fans(&self) -> Vec<FanInfo> {

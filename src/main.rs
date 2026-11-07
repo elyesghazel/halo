@@ -84,21 +84,33 @@ fn remote(action: &str) -> bool {
 }
 
 fn list() -> i32 {
-    let (found, blocked) = devices::detect(&[]);
-    for d in &found {
-        println!("{}  ({})", d.name(), d.detail());
-        for z in d.zones() {
-            let n = if z.configurable { "set up in the window".to_owned() } else { format!("{} LEDs", z.leds) };
-            println!("    {}: {n}", z.name);
+    // a running halo is talking to the devices: ask it instead of opening them a second time,
+    // which can freeze a Commander PRO
+    if running() {
+        match std::fs::read_to_string(engine::status_path()) {
+            Ok(s) => {
+                print!("{s}");
+                return 0;
+            }
+            Err(_) => {
+                eprintln!("halo is running but hasn't said what it found yet; try again in a moment");
+                return 1;
+            }
         }
     }
-    for b in &blocked {
-        println!("{}  -- {}", b.name, if b.permission { "no access yet, run `halo setup`" } else { &b.error });
-    }
+    let (found, blocked) = devices::detect(&[]);
+    let views: Vec<(String, String, Vec<devices::ZoneInfo>)> = found.iter().map(|d| (d.name(), d.detail(), d.zones())).collect();
+    print!("{}", engine::describe(&views, &blocked));
     if found.is_empty() && blocked.is_empty() {
-        println!("no supported devices found");
+        println!("No supported devices found.");
     }
     0
+}
+
+/// Another halo is running.
+fn running() -> bool {
+    let app = gio::Application::new(Some(APP_ID), gio::ApplicationFlags::IS_LAUNCHER);
+    app.register(gio::Cancellable::NONE).is_ok() && app.is_remote()
 }
 
 /// Changes the shared lighting; the running halo picks it up, else it's shown once.

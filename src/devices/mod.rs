@@ -55,6 +55,10 @@ pub trait Driver: Send {
     fn location(&self) -> String {
         String::new()
     }
+    /// The shortest time between two frames the device copes with.
+    fn min_interval(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     /// Fans and pumps halo can read and set.
     fn fans(&self) -> Vec<FanInfo> {
         Vec::new()
@@ -157,8 +161,12 @@ pub fn supported(node: &Node) -> Option<&'static Supported> {
 #[derive(Clone, Debug)]
 pub struct Blocked {
     pub name: String,
+    pub key: String,
+    pub dev: std::path::PathBuf,
     pub error: String,
     pub permission: bool,
+    /// It's there but doesn't answer: its firmware hung. A USB reset usually wakes it.
+    pub stuck: bool,
 }
 
 /// Every supported device plugged in, one per physical device; `skip` holds keys already open.
@@ -183,12 +191,20 @@ pub fn detect(skip: &[String]) -> (Vec<Box<dyn Driver>>, Vec<Blocked>) {
             Ok(d) => drivers.push(d),
             Err(e) => blocked.push(Blocked {
                 name: sup.name.to_owned(),
+                key,
+                dev: node.dev.clone(),
                 permission: e.kind() == io::ErrorKind::PermissionDenied,
+                stuck: is_stuck(&e),
                 error: e.to_string(),
             }),
         }
     }
     (drivers, blocked)
+}
+
+/// The device took a command but never answered, or the write itself timed out.
+pub fn is_stuck(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) || e.raw_os_error() == Some(libc::ETIMEDOUT) || e.raw_os_error() == Some(libc::EPIPE)
 }
 
 /// Rules that give the logged-in user access to every supported device.
@@ -204,9 +220,11 @@ pub fn udev_rules() -> String {
         }
         done.push((d.vid, d.pid));
         // udev has no trailing comments: the name goes on its own line
+        // the hidraw node to talk to it, the USB node to reset it when its firmware hangs
         s += &format!(
-            "# {}\nKERNEL==\"hidraw*\", ATTRS{{idVendor}}==\"{:04x}\", ATTRS{{idProduct}}==\"{:04x}\", TAG+=\"uaccess\"\n",
-            d.name, d.vid, d.pid
+            "# {}\nKERNEL==\"hidraw*\", ATTRS{{idVendor}}==\"{:04x}\", ATTRS{{idProduct}}==\"{:04x}\", TAG+=\"uaccess\"\n\
+             SUBSYSTEM==\"usb\", ENV{{DEVTYPE}}==\"usb_device\", ATTR{{idVendor}}==\"{:04x}\", ATTR{{idProduct}}==\"{:04x}\", TAG+=\"uaccess\"\n",
+            d.name, d.vid, d.pid, d.vid, d.pid
         );
     }
     s

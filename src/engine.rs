@@ -50,6 +50,8 @@ pub struct State {
 enum Msg {
     Changed,
     Rescan,
+    /// USB-reset a device that stopped answering (by key), then look again.
+    Reset(String),
     /// Leave the fans at a safe speed before quitting; answers when done.
     Shutdown(Sender<()>),
 }
@@ -94,6 +96,59 @@ struct Open {
     fans: Vec<FanInfo>,
     /// What was last sent per zone, and when.
     sent: Vec<(Vec<Rgb>, Instant)>,
+    min_interval: Duration,
+    last_frame: Instant,
+}
+
+/// What a scan found, from the scanning thread.
+type Scan = (Vec<Box<dyn Driver>>, Vec<Blocked>, bool);
+
+/// Looks for devices off the lighting thread: opening one that hangs can take seconds, and the
+/// lights must keep going meanwhile. Devices that stopped answering get a USB reset (at most
+/// once every few minutes each, unless asked) and one more try.
+fn scan(skip: Vec<String>, locations: Vec<String>, openrgb: bool, force_reset: Vec<String>, resets: Arc<Mutex<HashMap<String, Instant>>>) -> Scan {
+    let (mut found, mut blocked) = devices::detect(&skip);
+    let mut again = false;
+    for b in blocked.iter().filter(|b| b.stuck) {
+        let mut last = resets.lock().unwrap();
+        let due = force_reset.contains(&b.key) || last.get(&b.key).is_none_or(|t| t.elapsed() > Duration::from_secs(300));
+        if !due {
+            continue;
+        }
+        last.insert(b.key.clone(), Instant::now());
+        drop(last);
+        match crate::hid::reset(&b.dev) {
+            Ok(()) => {
+                eprintln!("halo: {} wasn't answering; reset it", b.name);
+                again = true;
+            }
+            Err(e) => {
+                eprintln!("halo: {} wasn't answering; reset failed: {e}", b.name);
+                // no access to the USB node yet (old udev rule): try again once there is
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    resets.lock().unwrap().remove(&b.key);
+                }
+            }
+        }
+    }
+    if again {
+        // the device comes back with a new hidraw node after a moment
+        std::thread::sleep(Duration::from_secs(3));
+        let mut keys = skip.clone();
+        keys.extend(found.iter().map(|d| d.key()));
+        let (more, still) = devices::detect(&keys);
+        found.extend(more);
+        blocked = still;
+    }
+    if openrgb {
+        let mut locs = locations;
+        locs.extend(found.iter().map(|d| d.location()));
+        let mut keys = skip;
+        keys.extend(found.iter().map(|d| d.key()));
+        found.extend(devices::openrgb::detect(&locs, &keys));
+    }
+    let bridged = found.iter().any(|d| d.key().starts_with("openrgb:"));
+    (found, blocked, bridged)
 }
 
 impl Engine {
@@ -129,6 +184,10 @@ impl Engine {
         let _ = self.tx.send(Msg::Rescan);
     }
 
+    pub fn reset(&self, key: &str) {
+        let _ = self.tx.send(Msg::Reset(key.to_owned()));
+    }
+
     /// Before quitting: fans halo was steering go to a safe fixed speed, since the devices
     /// keep the last one they got.
     pub fn shutdown(&self) {
@@ -147,41 +206,66 @@ impl Engine {
         let mut buf = Vec::new();
         // fan id -> (duty last set, when)
         let mut fan_set: HashMap<String, (u8, Instant)> = HashMap::new();
+        let mut scanning: Option<Receiver<Scan>> = None;
+        let mut force_reset: Vec<String> = Vec::new();
+        let resets: Arc<Mutex<HashMap<String, Instant>>> = Arc::default();
 
         loop {
             // find devices: at the start, when asked, and every few seconds while some are blocked
             let blocked_any = !self.state.lock().unwrap().blocked.is_empty();
             let due = last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(if blocked_any || open.is_empty() { 3 } else { 15 }));
-            if rescan || due {
+            if (rescan || due) && scanning.is_none() {
                 rescan = false;
-                last_scan = Some(Instant::now());
-                let (found, blocked) = if demo && open.is_empty() {
-                    (devices::demo::all(), Vec::new())
-                } else if demo {
-                    (Vec::new(), Vec::new())
-                } else {
-                    let keys: Vec<String> = open.iter().map(|o| o.driver.key()).collect();
-                    let (mut found, blocked) = devices::detect(&keys);
-                    if self.cfg.lock().unwrap().openrgb {
-                        let locs: Vec<String> = open.iter().chain(&[]).map(|o| o.driver.location()).chain(found.iter().map(|d| d.location())).collect();
-                        let bridged = devices::openrgb::detect(&locs, &keys);
-                        self.state.lock().unwrap().openrgb |= !bridged.is_empty();
-                        found.extend(bridged);
+                if demo {
+                    if open.is_empty() {
+                        let (stx, srx) = mpsc::channel();
+                        let _ = stx.send((devices::demo::all(), Vec::new(), false));
+                        scanning = Some(srx);
                     }
-                    (found, blocked)
-                };
-                let changed = !found.is_empty() || self.state.lock().unwrap().blocked.len() != blocked.len();
-                for driver in found {
-                    let zones = driver.zones();
-                    let fans = driver.fans();
-                    let sent = zones.iter().map(|_| (Vec::new(), Instant::now())).collect();
-                    open.push(Open { driver, zones, fans, sent });
+                    last_scan = Some(Instant::now());
+                } else {
+                    let skip: Vec<String> = open.iter().map(|o| o.driver.key()).collect();
+                    let locs: Vec<String> = open.iter().map(|o| o.driver.location()).collect();
+                    let openrgb = self.cfg.lock().unwrap().openrgb;
+                    let force = std::mem::take(&mut force_reset);
+                    let resets = resets.clone();
+                    let (stx, srx) = mpsc::channel();
+                    std::thread::Builder::new()
+                        .name("halo-scan".into())
+                        .spawn(move || {
+                            let _ = stx.send(scan(skip, locs, openrgb, force, resets));
+                        })
+                        .expect("thread");
+                    scanning = Some(srx);
                 }
-                let mut st = self.state.lock().unwrap();
-                st.blocked = blocked;
-                st.scanned = true;
-                if changed || st.devices.len() != open.len() {
-                    st.generation += 1;
+            }
+            if let Some(srx) = &scanning {
+                match srx.try_recv() {
+                    Ok((found, blocked, bridged)) => {
+                        scanning = None;
+                        last_scan = Some(Instant::now());
+                        let changed = !found.is_empty() || self.state.lock().unwrap().blocked.len() != blocked.len();
+                        for driver in found {
+                            let zones = driver.zones();
+                            let fans = driver.fans();
+                            let sent = zones.iter().map(|_| (Vec::new(), Instant::now())).collect();
+                            let min_interval = driver.min_interval();
+                            open.push(Open { driver, zones, fans, sent, min_interval, last_frame: Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now) });
+                        }
+                        if !demo {
+                            let views: Vec<_> = open.iter().map(|o| (o.driver.name(), o.driver.detail(), o.zones.clone())).collect();
+                            let _ = std::fs::write(status_path(), describe(&views, &blocked));
+                        }
+                        let mut st = self.state.lock().unwrap();
+                        st.openrgb = bridged || open.iter().any(|o| o.driver.key().starts_with("openrgb:"));
+                        st.blocked = blocked;
+                        st.scanned = true;
+                        if changed || st.devices.len() != open.len() {
+                            st.generation += 1;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => scanning = None,
+                    Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
 
@@ -199,6 +283,8 @@ impl Engine {
                 let mut zviews = Vec::new();
                 let mut any = false;
                 let mut err = None;
+                // slow devices skip frames; the next one catches up
+                let frame_due = o.last_frame.elapsed() >= o.min_interval;
                 for (zi, info) in o.zones.iter().enumerate() {
                     let id = zone_id(&key, zi);
                     let zc = cfg.zones.get(&id).cloned().unwrap_or_default();
@@ -209,7 +295,7 @@ impl Engine {
                     let colors: Vec<Rgb> = buf.iter().map(|c| c.scale(k)).collect();
                     let (last, when) = &o.sent[zi];
                     // resend now and then even when nothing changed: devices forget after sleep
-                    if err.is_none() && (*last != colors || when.elapsed() > Duration::from_secs(5)) && !colors.is_empty() {
+                    if err.is_none() && frame_due && (*last != colors || when.elapsed() > Duration::from_secs(5)) && !colors.is_empty() {
                         match o.driver.set_zone(zi, &colors) {
                             Ok(()) => {
                                 o.sent[zi] = (colors.clone(), Instant::now());
@@ -230,6 +316,7 @@ impl Engine {
                     frames.insert(id, colors);
                 }
                 if err.is_none() && any {
+                    o.last_frame = Instant::now();
                     err = o.driver.commit().err();
                 }
                 if err.is_none() && keepalive {
@@ -267,6 +354,10 @@ impl Engine {
             let wait = if animated { Duration::from_millis(33) } else { Duration::from_millis(500) };
             match rx.recv_timeout(wait) {
                 Ok(Msg::Rescan) => rescan = true,
+                Ok(Msg::Reset(key)) => {
+                    force_reset.push(key);
+                    rescan = true;
+                }
                 Ok(Msg::Shutdown(done)) => {
                     for o in open.iter_mut() {
                         let key = o.driver.key();
@@ -352,6 +443,34 @@ impl Engine {
         st.fans = fans;
         st.temps = temps;
     }
+}
+
+/// Where the running halo says what it found, for `halo list`.
+pub fn status_path() -> std::path::PathBuf {
+    dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join("halo-devices.txt")
+}
+
+/// What `halo list` prints.
+pub fn describe(found: &[(String, String, Vec<ZoneInfo>)], blocked: &[Blocked]) -> String {
+    let mut s = String::new();
+    for (name, detail, zones) in found {
+        s += &format!("{name}  ({detail})\n");
+        for z in zones {
+            let n = if z.configurable { "set up in the window".to_owned() } else { format!("{} LEDs", z.leds) };
+            s += &format!("    {}: {n}\n", z.name);
+        }
+    }
+    for b in blocked {
+        let why = if b.permission {
+            "no access yet, run `halo setup`"
+        } else if b.stuck {
+            "not answering (halo resets it over USB; if that doesn't help, power the PC fully off for 10 s)"
+        } else {
+            &b.error
+        };
+        s += &format!("{}  -- {why}\n", b.name);
+    }
+    s
 }
 
 /// For the command line when no window is running: shows `cfg` once and exits.

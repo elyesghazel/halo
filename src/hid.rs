@@ -3,7 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// One hidraw node, as sysfs describes it.
@@ -63,6 +63,34 @@ fn usage_page(desc: &[u8]) -> u16 {
         [0x06, lo, hi, ..] => u16::from_le_bytes([*lo, *hi]),
         _ => 0,
     }
+}
+
+/// Resets the USB device behind a hidraw node, as if it were unplugged and plugged back in.
+/// Wakes controllers whose firmware stopped answering. Needs write access to the device's
+/// /dev/bus/usb node, which halo's udev rule gives.
+pub fn reset(dev: &Path) -> io::Result<()> {
+    let name = dev.file_name().ok_or(io::ErrorKind::NotFound)?;
+    let mut sys = std::fs::canonicalize(Path::new("/sys/class/hidraw").join(name).join("device"))?;
+    // up from the HID device to the USB device (the directory with busnum/devnum)
+    loop {
+        if sys.join("busnum").is_file() && sys.join("devnum").is_file() {
+            break;
+        }
+        if !sys.pop() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+    }
+    let num = |f: &str| -> io::Result<u32> {
+        std::fs::read_to_string(sys.join(f))?.trim().parse().map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+    };
+    let node = format!("/dev/bus/usb/{:03}/{:03}", num("busnum")?, num("devnum")?);
+    let file = OpenOptions::new().write(true).open(&node)?;
+    // USBDEVFS_RESET = _IO('U', 20)
+    // SAFETY: an ioctl without arguments on an open usbfs file
+    if unsafe { libc::ioctl(file.as_raw_fd(), 0x5514 as _) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub struct Device {

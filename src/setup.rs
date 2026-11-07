@@ -15,10 +15,15 @@ pub fn access_installed() -> bool {
     std::fs::read_to_string(RULES).is_ok_and(|s| s == devices::udev_rules())
 }
 
+/// An older halo wrote the rule; this one needs a newer version of it.
+pub fn access_outdated() -> bool {
+    std::path::Path::new(RULES).exists() && !access_installed()
+}
+
 /// Writes the udev rule as root (pkexec asks for the password) and applies it right away.
 pub fn install_access() -> Result<(), String> {
     let script = format!(
-        "cat > {RULES} && udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw --action=change && udevadm settle -t 5"
+        "cat > {RULES} && udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --action=change && udevadm settle -t 5"
     );
     let (cmd, args): (&str, Vec<&str>) = if unsafe { libc::geteuid() } == 0 {
         ("sh", vec!["-c", &script])
