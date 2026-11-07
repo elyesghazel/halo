@@ -77,7 +77,7 @@ pub fn run(background: bool, demo: bool) -> glib::ExitCode {
             repaint(&e.cfg.lock().unwrap());
 
             // one clock for every animation
-            glib::timeout_add_local(Duration::from_millis(33), || {
+            glib::timeout_add_local(Duration::from_millis(50), || {
                 LIVE.with(|l| {
                     l.borrow_mut().retain(|w| match w.upgrade() {
                         Some(a) => {
@@ -248,7 +248,7 @@ fn rebuild(win: &Rc<Win>, keep: Option<String>) {
 
     for d in &devices {
         let glyph = device_glyph(&d.name);
-        let first = d.zones.first().map(|z| z.id.clone());
+        let first = d.zones.iter().find(|z| z.leds > 0).map(|z| z.id.clone());
         let zones = d.zones.iter().filter(|z| z.leds > 0).count();
         let sub = format!("{zones} zone{}", if zones == 1 { "" } else { "s" });
         win.list.append(&side_row(glyph, &short_name(&d.name), Some(&sub), first.map(|id| (win.engine.clone(), id))));
