@@ -23,7 +23,7 @@ pub fn access_outdated() -> bool {
 /// Writes the udev rule as root (pkexec asks for the password) and applies it right away.
 pub fn install_access() -> Result<(), String> {
     let script = format!(
-        "cat > {RULES} && udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --action=change && udevadm settle -t 5"
+        "cat > {RULES} && echo i2c-dev > /etc/modules-load.d/halo.conf && (modprobe i2c-dev || true) && udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=i2c-dev --action=change && udevadm settle -t 5"
     );
     let (cmd, args): (&str, Vec<&str>) = if unsafe { libc::geteuid() } == 0 {
         ("sh", vec!["-c", &script])

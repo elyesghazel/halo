@@ -8,6 +8,7 @@ pub mod demo;
 pub mod kraken2;
 pub mod nzxt;
 pub mod openrgb;
+pub mod ram;
 
 use std::io;
 
@@ -199,6 +200,10 @@ pub fn detect(skip: &[String]) -> (Vec<Box<dyn Driver>>, Vec<Blocked>) {
             }),
         }
     }
+    // RGB RAM on the SMBus
+    if !skip.iter().any(|k| k.starts_with("smbus:")) {
+        drivers.extend(ram::detect(false));
+    }
     (drivers, blocked)
 }
 
@@ -227,6 +232,9 @@ pub fn udev_rules() -> String {
             d.name, d.vid, d.pid, d.vid, d.pid
         );
     }
+    // RAM lighting sits on the mainboard's SMBus; only SMBus adapters, not graphics card buses
+    s += "# RGB RAM on the mainboard SMBus\n\
+          SUBSYSTEM==\"i2c-dev\", ATTR{name}==\"SMBus*\", TAG+=\"uaccess\"\n";
     s
 }
 

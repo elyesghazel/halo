@@ -40,7 +40,7 @@ if [ "$action" = uninstall ]; then
     done
     if [ -f /etc/udev/rules.d/60-halo.rules ]; then
         say "removing the device access rule (asks for your password)"
-        if has pkexec; then pkexec rm -f /etc/udev/rules.d/60-halo.rules; else sudo rm -f /etc/udev/rules.d/60-halo.rules; fi
+        if has pkexec; then pkexec rm -f /etc/udev/rules.d/60-halo.rules /etc/modules-load.d/halo.conf; else sudo rm -f /etc/udev/rules.d/60-halo.rules /etc/modules-load.d/halo.conf; fi
     fi
     say "halo removed. Your settings are still in $conf/halo"
     exit 0

@@ -298,7 +298,9 @@ fn rebuild(win: &Rc<Win>, keep: Option<String>) {
 
 fn device_glyph(name: &str) -> &'static str {
     let n = name.to_lowercase();
-    if n.contains("kraken") {
+    if n.contains("ram") {
+        "\u{f035b}"
+    } else if n.contains("kraken") {
         "\u{f058c}"
     } else if n.contains("asus") || n.contains("mainboard") {
         "\u{f061a}"

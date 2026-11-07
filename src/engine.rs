@@ -353,7 +353,10 @@ impl Engine {
 
             let wait = if animated { Duration::from_millis(33) } else { Duration::from_millis(500) };
             match rx.recv_timeout(wait) {
-                Ok(Msg::Rescan) => rescan = true,
+                Ok(Msg::Rescan) => {
+                    devices::ram::forget();
+                    rescan = true;
+                }
                 Ok(Msg::Reset(key)) => {
                     force_reset.push(key);
                     rescan = true;
