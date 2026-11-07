@@ -1,0 +1,28 @@
+# Push a tag like v0.2.0: builds halo and attaches halo-x86_64-linux.tar.gz to a release,
+# which get.sh downloads (no Rust needed on the user's side).
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    # Ubuntu 24.04: GTK 4.14 and glibc 2.39, so the binary runs on any distro at least that new
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Pack
+        run: |
+          d=halo-x86_64-linux
+          mkdir $d
+          cp target/release/halo packaging/60-halo.rules packaging/halo.conf packaging/ch.elyesghazel.halo.desktop assets/halo.svg LICENSE README.md $d/
+          tar czf $d.tar.gz $d
+          sha256sum $d.tar.gz > $d.tar.gz.sha256
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" halo-x86_64-linux.tar.gz halo-x86_64-linux.tar.gz.sha256 --title "halo ${GITHUB_REF_NAME#v}" --generate-notes
