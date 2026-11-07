@@ -20,11 +20,23 @@ pub struct Config {
     pub lighting: Lighting,
     /// By zone id ("<device key>/<zone number>").
     pub zones: BTreeMap<String, ZoneCfg>,
+    /// Use devices from a running OpenRGB SDK server too.
+    pub openrgb: bool,
+    /// Speed settings by fan id.
+    pub fans: BTreeMap<String, crate::fans::FanCfg>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: "zunder".into(), accent: String::new(), brightness: 100, lighting: Lighting::default(), zones: BTreeMap::new() }
+        Config {
+            theme: "zunder".into(),
+            accent: String::new(),
+            brightness: 100,
+            lighting: Lighting::default(),
+            zones: BTreeMap::new(),
+            openrgb: true,
+            fans: BTreeMap::new(),
+        }
     }
 }
 

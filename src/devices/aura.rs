@@ -35,6 +35,7 @@ pub struct Aura {
     zones: Vec<Zone>,
     /// When direct mode was last (re)entered; the board drops it after sleep.
     entered: Option<Instant>,
+    path: String,
 }
 
 impl Aura {
@@ -82,7 +83,7 @@ impl Aura {
         dev.write(&[0xec, 0x52, 0x53, 0x00, 0x01], LEN)?;
         let product = std::fs::read_to_string("/sys/class/dmi/id/board_name").map(|s| s.trim().to_owned()).unwrap_or_default();
         let name = if product.is_empty() { name.to_owned() } else { format!("ASUS {product}") };
-        Ok(Aura { dev, name, key: node.key(), firmware, zones, entered: None })
+        Ok(Aura { dev, name, key: node.key(), firmware, zones, entered: None, path: node.dev.display().to_string() })
     }
 
     fn enter_direct(&mut self) -> io::Result<()> {
@@ -104,6 +105,9 @@ impl Driver for Aura {
     }
     fn detail(&self) -> String {
         self.firmware.clone()
+    }
+    fn location(&self) -> String {
+        self.path.clone()
     }
 
     fn zones(&self) -> Vec<ZoneInfo> {

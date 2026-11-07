@@ -5,11 +5,15 @@
 //! with the channel as a bit mask and up to 20 GRB triples, `0x22 0x11` for LEDs 21-40, then
 //! `0x22 0xa0` to show them. On the Kraken X3 channel 0 is the RGB header, 1 the pump ring and 2
 //! the logo.
+//!
+//! Kraken X3 cooling: the device sends `0x75 0x02` status reports on its own (liquid °C at 15 +
+//! 16/10, pump rpm at 17-18 LE, pump duty at 19). `0x72 0x01 0x00 0x00` + 40 duties sets the pump
+//! curve for 20-59 °C liquid; halo sends the same duty 40 times for a fixed speed.
 
 use std::io;
 use std::time::Duration;
 
-use super::{Driver, Shape, ZoneInfo};
+use super::{Cooling, Driver, FanInfo, Shape, ZoneInfo};
 use crate::color::Rgb;
 use crate::hid::{Device, Node};
 
@@ -24,6 +28,9 @@ pub struct Hue2 {
     kraken: bool,
     /// Per channel: (accessory names, LED count).
     channels: Vec<(Vec<&'static str>, usize)>,
+    path: String,
+    /// Last status: liquid °C, pump rpm, pump duty.
+    status: Option<(f64, u32, u8)>,
 }
 
 /// LED count and name for a HUE 2 accessory id.
@@ -60,7 +67,16 @@ impl Hue2 {
         let mut dev = Device::open(node)?;
         dev.drain();
         let kraken = name.contains("Kraken");
-        let mut me = Hue2 { dev, name: name.to_owned(), key: node.key(), firmware: String::new(), kraken, channels: Vec::new() };
+        let mut me = Hue2 {
+            dev,
+            name: name.to_owned(),
+            key: node.key(),
+            firmware: String::new(),
+            kraken,
+            channels: Vec::new(),
+            path: node.dev.display().to_string(),
+            status: None,
+        };
 
         me.dev.write(&[0x10, 0x01], LEN)?;
         if let Some(r) = me.dev.read_until(Duration::from_millis(300), |r| r.len() > 19 && r[0] == 0x11 && r[1] == 0x01)? {
@@ -141,8 +157,48 @@ impl Driver for Hue2 {
         apply[12] = 0x32;
         apply[15] = 0x01;
         self.dev.write(&apply, LEN)?;
-        // the device sends status reports on its own; don't let them pile up
-        self.dev.drain();
+        // the device sends status reports on its own; keep the newest
+        self.poll_status()
+    }
+
+    fn location(&self) -> String {
+        self.path.clone()
+    }
+
+    fn fans(&self) -> Vec<FanInfo> {
+        if self.kraken { vec![FanInfo { label: "Pump".into(), pump: true, min_duty: 50 }] } else { Vec::new() }
+    }
+
+    fn cooling(&mut self) -> io::Result<Cooling> {
+        self.poll_status()?;
+        let mut c = Cooling::default();
+        if let Some((liquid, rpm, duty)) = self.status {
+            c.fans.push((rpm, Some(duty)));
+            c.temps.push(("Liquid".into(), liquid));
+        } else if self.kraken {
+            c.fans.push((0, None));
+        }
+        Ok(c)
+    }
+
+    fn set_fan(&mut self, fan: usize, duty: u8) -> io::Result<()> {
+        if !self.kraken || fan != 0 {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let mut r = vec![0x72, 0x01, 0x00, 0x00];
+        r.extend(std::iter::repeat_n(duty.clamp(20, 100), 40));
+        self.dev.write(&r, LEN)
+    }
+}
+
+impl Hue2 {
+    fn poll_status(&mut self) -> io::Result<()> {
+        while let Some(r) = self.dev.read(Duration::ZERO)? {
+            if self.kraken && r.len() > 19 && r[0] == 0x75 && r[1] == 0x02 && !(r[15] == 0xff && r[16] == 0xff) {
+                let liquid = r[15] as f64 + r[16] as f64 / 10.0;
+                self.status = Some((liquid, u16::from_le_bytes([r[17], r[18]]) as u32, r[19]));
+            }
+        }
         Ok(())
     }
 }

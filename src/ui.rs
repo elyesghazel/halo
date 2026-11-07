@@ -14,6 +14,7 @@ use crate::config::{self, Config, Part, PartKind, PRESETS, UNSET_LEDS};
 use crate::devices::{self, Shape};
 use crate::effects::{self, Effect, Lighting};
 use crate::engine::{Engine, ZoneView};
+use crate::fans;
 use crate::setup;
 use crate::theme::{self, BUILTIN};
 
@@ -23,6 +24,8 @@ thread_local! {
     static PALETTE: gtk::CssProvider = gtk::CssProvider::new();
     /// Colors for drawing: ghost (empty LED), bg.
     static INK: RefCell<(Rgb, Rgb)> = RefCell::new((Rgb(0x34, 0x34, 0x3f), Rgb(0x0e, 0x0e, 0x14)));
+    /// accent, fg, faint
+    static INK2: RefCell<(Rgb, Rgb, Rgb)> = RefCell::new((Rgb(0xb4, 0xbe, 0xfe), Rgb(0xe6, 0xe6, 0xee), Rgb(0x5a, 0x5a, 0x6a)));
     /// Everything that animates; redrawn every frame while the window is up.
     static LIVE: RefCell<Vec<glib::WeakRef<gtk::DrawingArea>>> = const { RefCell::new(Vec::new()) };
     static T0: Instant = Instant::now();
@@ -41,6 +44,7 @@ fn repaint(cfg: &Config) {
     PALETTE.with(|prov| prov.load_from_string(&theme::define_colors(&p)));
     let get = |i: usize| Rgb::parse(&p[i]).unwrap_or_default();
     INK.with(|ink| *ink.borrow_mut() = (get(4), get(0)));
+    INK2.with(|ink| *ink.borrow_mut() = (get(5), get(1), get(3)));
 }
 
 pub fn run(background: bool, demo: bool) -> glib::ExitCode {
@@ -59,7 +63,11 @@ pub fn run(background: bool, demo: bool) -> glib::ExitCode {
             let quit = gio::SimpleAction::new("quit", None);
             quit.connect_activate({
                 let app = app.clone();
-                move |_, _| app.quit()
+                let e = e.clone();
+                move |_, _| {
+                    e.shutdown();
+                    app.quit()
+                }
             });
             let reload = gio::SimpleAction::new("reload", None);
             reload.connect_activate({
@@ -213,6 +221,10 @@ fn signature(e: &Engine) -> String {
     for d in &st.devices {
         s += &format!("{}:{};", d.key, d.zones.len());
     }
+    s += "|";
+    for f in &st.fans {
+        s += &f.id;
+    }
     s
 }
 
@@ -238,6 +250,11 @@ fn rebuild(win: &Rc<Win>, keep: Option<String>) {
     win.list.append(&side_row("\u{f03d8}", "All devices", None, None));
     pages.push("all".to_owned());
     add_page("all", all_page(win, &devices, &blocked, scanned));
+
+    let nfans = win.engine.state.lock().unwrap().fans.iter().filter(|f| f.rpm > 0 || f.controllable).count();
+    win.list.append(&side_row("\u{f0210}", "Fans", Some(&format!("{nfans} spinning")), None));
+    pages.push("fans".to_owned());
+    add_page("fans", fans_page(win));
 
     let head = gtk::ListBoxRow::new();
     head.set_selectable(false);
@@ -269,7 +286,9 @@ fn rebuild(win: &Rc<Win>, keep: Option<String>) {
     add_page("setup", setup_page(win, &devices, &blocked));
 
     *win.pages.borrow_mut() = pages;
-    let want = keep.filter(|k| win.pages.borrow().contains(k)).unwrap_or_else(|| "all".into());
+    // HALO_PAGE=fans etc.: open on that page, for screenshots
+    let first = std::env::var("HALO_PAGE").unwrap_or_else(|_| "all".into());
+    let want = keep.or(Some(first)).filter(|k| win.pages.borrow().contains(k)).unwrap_or_else(|| "all".into());
     let idx = win.pages.borrow().iter().position(|p| *p == want).unwrap_or(0);
     win.stack.set_visible_child_name(&want);
     win.list.select_row(win.list.row_at_index(idx as i32).as_ref());
@@ -657,13 +676,20 @@ fn parts_editor(e: &Engine, z: &ZoneView, on_change: impl Fn(&ZoneView) + 'stati
 
     // add a preset, or a custom count
     let add = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let mut names: Vec<String> = vec!["Add a fan or strip…".into()];
+    let mut names: Vec<String> = vec!["fan or strip…".into()];
     names.extend(PRESETS.iter().map(|p| format!("{} ({} LEDs)", p.label, p.leds)));
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    // how many of the picked one: "3 × LL120"
+    let times = gtk::SpinButton::with_range(1.0, 12.0, 1.0);
+    times.set_value(1.0);
+    times.set_tooltip_text(Some("How many of them"));
+    add.append(&times);
+    add.append(&label("×", &["hl-dim"]));
     let dd = gtk::DropDown::from_strings(&refs);
     dd.connect_selected_notify({
         let parts = parts.clone();
         let commit = commit.clone();
+        let times = times.clone();
         move |dd| {
             let i = dd.selected() as usize;
             if i == 0 {
@@ -672,16 +698,21 @@ fn parts_editor(e: &Engine, z: &ZoneView, on_change: impl Fn(&ZoneView) + 'stati
             let p = &PRESETS[i - 1];
             let short = p.label.split(" fan").next().unwrap_or(p.label).split(" (").next().unwrap_or(p.label);
             let short = if short.starts_with("ARGB") { String::new() } else { short.replace("Corsair ", "") };
-            parts.borrow_mut().push(Part { kind: p.kind, leds: p.leds, label: short });
+            for _ in 0..times.value() as usize {
+                parts.borrow_mut().push(Part { kind: p.kind, leds: p.leds, label: short.clone() });
+            }
             commit();
             dd.set_selected(0);
+            times.set_value(1.0);
         }
     });
     add.append(&dd);
-    add.append(&label("or", &["hl-dim"]));
+    // anything else, by LED count
+    let custom = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    custom.append(&label("or by LED count", &["hl-dim"]));
     let spin = gtk::SpinButton::with_range(1.0, max as f64, 1.0);
     spin.set_value(16.0);
-    add.append(&spin);
+    custom.append(&spin);
     let fan = gtk::Button::with_label("+ fan");
     let strip = gtk::Button::with_label("+ strip");
     for (btn, kind) in [(&fan, PartKind::Fan), (&strip, PartKind::Strip)] {
@@ -693,9 +724,10 @@ fn parts_editor(e: &Engine, z: &ZoneView, on_change: impl Fn(&ZoneView) + 'stati
             commit();
         });
     }
-    add.append(&fan);
-    add.append(&strip);
+    custom.append(&fan);
+    custom.append(&strip);
     b.append(&add);
+    b.append(&custom);
     b.upcast()
 }
 
@@ -1301,6 +1333,325 @@ fn zone_art(e: &Engine, z: &ZoneView, k: f64) -> gtk::DrawingArea {
             }
             i += n;
         }
+    });
+    live(&a);
+    a
+}
+
+// ───────────────────────────── fans ─────────────────────────────
+
+/// A temperature's color: cool to hot.
+fn heat(c: f64) -> &'static str {
+    if c >= 80.0 {
+        "hl-hot"
+    } else if c >= 65.0 {
+        "hl-warm"
+    } else {
+        "hl-cool"
+    }
+}
+
+fn fans_page(win: &Rc<Win>) -> gtk::Widget {
+    let p = page();
+    let e = win.engine.clone();
+    let (fans, temps) = {
+        let st = e.state.lock().unwrap();
+        (st.fans.clone(), st.temps.clone())
+    };
+
+    p.append(&head("Temperatures"));
+    let tbox = gtk::FlowBox::new();
+    tbox.set_selection_mode(gtk::SelectionMode::None);
+    tbox.set_max_children_per_line(6);
+    tbox.set_column_spacing(10);
+    tbox.set_row_spacing(10);
+    // the interesting ones first
+    let mut order: Vec<&fans::Temp> = temps.iter().collect();
+    let rank = |t: &fans::Temp| match t.device.as_str() {
+        "CPU" => 0,
+        d if d.starts_with("GPU") => 1,
+        _ if t.label == "Liquid" => 2,
+        "Mainboard" => 4,
+        "SSD" => 5,
+        _ => 3,
+    };
+    order.sort_by_key(|t| rank(t));
+    let mut temp_labels: Vec<(String, gtk::Label)> = Vec::new();
+    for t in order.iter().take(12) {
+        let tile = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        tile.add_css_class("hl-temp");
+        let dev = short_name(&t.device);
+        let name = if t.label == t.device || t.label.starts_with("Temp") { dev } else { format!("{dev} · {}", t.label) };
+        tile.append(&label(&name, &["hl-dim"]));
+        let v = label(&format!("{:.1}°", t.celsius), &["hl-temp-value", heat(t.celsius)]);
+        tile.append(&v);
+        temp_labels.push((t.id.clone(), v));
+        tbox.insert(&tile, -1);
+    }
+    if temps.is_empty() {
+        tbox.insert(&label("No temperature sensors found.", &["hl-dim"]), -1);
+    }
+    p.append(&tbox);
+
+    let fh = head("Fans");
+    let empty_sw = gtk::Switch::new();
+    empty_sw.set_valign(gtk::Align::Center);
+    let empty_lbl = label("empty headers", &["hl-dim"]);
+    fh.append(&empty_lbl);
+    fh.append(&empty_sw);
+    p.append(&fh);
+    p.append(&label(
+        "Speeds come from halo's own devices and from the kernel (mainboard, GPU). The ones with a mode menu halo can set; the rest follow your BIOS or GPU driver.",
+        &["hl-dim"],
+    ));
+
+    let grid = gtk::FlowBox::new();
+    grid.set_selection_mode(gtk::SelectionMode::None);
+    grid.set_max_children_per_line(3);
+    grid.set_min_children_per_line(1);
+    grid.set_column_spacing(12);
+    grid.set_row_spacing(12);
+    grid.set_homogeneous(true);
+    grid.set_margin_top(8);
+
+    struct Live {
+        id: String,
+        rpm: gtk::Label,
+        duty: gtk::Label,
+        follow: gtk::Label,
+    }
+    let mut lives: Vec<Live> = Vec::new();
+    let mut empties: Vec<gtk::Widget> = Vec::new();
+    // halo's own first, then by device
+    let mut sorted = fans.clone();
+    sorted.sort_by_key(|f| (!f.controllable, f.device.clone()));
+    for f in &sorted {
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        card.add_css_class("hl-fan");
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        top.append(&fan_art(&e, &f.id, f.pump));
+        let names = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        names.set_valign(gtk::Align::Center);
+        names.append(&label(&f.label, &["hl-setting-title"]));
+        names.append(&label(&short_name(&f.device), &["hl-dim"]));
+        top.append(&names);
+        card.append(&top);
+
+        let nums = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let rpm = label(&format!("{} rpm", f.rpm), &["hl-fan-rpm"]);
+        let duty = label(&f.duty.map(|d| format!("{d}%")).unwrap_or_default(), &["hl-dim"]);
+        duty.set_valign(gtk::Align::End);
+        nums.append(&rpm);
+        nums.append(&duty);
+        card.append(&nums);
+
+        let follow = label("", &["hl-help"]);
+        if f.controllable {
+            card.append(&fan_controls(&e, f, &follow));
+        } else {
+            card.append(&label("set by BIOS / driver", &["hl-help"]));
+        }
+        card.append(&follow);
+        lives.push(Live { id: f.id.clone(), rpm, duty, follow });
+        let child = gtk::FlowBoxChild::new();
+        child.set_child(Some(&card));
+        if f.rpm == 0 && !f.controllable {
+            child.set_visible(false);
+            empties.push(child.clone().upcast());
+        }
+        grid.insert(&child, -1);
+    }
+    if fans.is_empty() {
+        grid.insert(&label("No fans found yet.", &["hl-dim"]), -1);
+    }
+    empty_lbl.set_visible(!empties.is_empty());
+    empty_sw.set_visible(!empties.is_empty());
+    empty_sw.connect_active_notify(move |sw| {
+        for w in &empties {
+            w.set_visible(sw.is_active());
+        }
+    });
+    p.append(&grid);
+
+    // numbers once a second
+    let pw = p.downgrade();
+    glib::timeout_add_local(Duration::from_millis(1000), move || {
+        let Some(page) = pw.upgrade() else { return glib::ControlFlow::Break };
+        if !page.is_mapped() {
+            return glib::ControlFlow::Continue;
+        }
+        let (fans, temps, cfg) = {
+            let st = e.state.lock().unwrap();
+            (st.fans.clone(), st.temps.clone(), e.cfg.lock().unwrap().fans.clone())
+        };
+        for l in &lives {
+            let Some(f) = fans.iter().find(|f| f.id == l.id) else { continue };
+            l.rpm.set_label(&format!("{} rpm", f.rpm));
+            l.duty.set_label(&f.duty.map(|d| format!("{d}%")).unwrap_or_default());
+            let fc = cfg.get(&f.id).cloned().unwrap_or_default();
+            let text = match fc.mode {
+                fans::Mode::Silent | fans::Mode::Balanced | fans::Mode::Performance => {
+                    let sensor = if fc.sensor.is_empty() { fans::default_sensor(f.pump, &temps).to_owned() } else { fc.sensor.clone() };
+                    match fans::pick(&temps, &sensor) {
+                        Some(t) => format!("follows {} at {:.0}°", sensor_name(&sensor, &temps), t.celsius),
+                        None => "no temperature: running full".to_owned(),
+                    }
+                }
+                _ => String::new(),
+            };
+            l.follow.set_label(&text);
+            l.follow.set_visible(!text.is_empty());
+        }
+        for (id, lbl) in &temp_labels {
+            if let Some(t) = temps.iter().find(|t| &t.id == id) {
+                lbl.set_label(&format!("{:.1}°", t.celsius));
+                for c in ["hl-hot", "hl-warm", "hl-cool"] {
+                    lbl.remove_css_class(c);
+                }
+                lbl.add_css_class(heat(t.celsius));
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+    p.upcast()
+}
+
+fn sensor_name(sensor: &str, temps: &[fans::Temp]) -> String {
+    match sensor {
+        "cpu" => "CPU".into(),
+        "gpu" => "GPU".into(),
+        "liquid" => "liquid".into(),
+        id => temps.iter().find(|t| t.id == id).map(|t| format!("{} {}", t.device, t.label)).unwrap_or_else(|| id.to_owned()),
+    }
+}
+
+/// Mode menu, and a slider (fixed) or sensor menu (curves).
+fn fan_controls(e: &Engine, f: &fans::Fan, follow: &gtk::Label) -> gtk::Widget {
+    let b = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let cur = e.cfg.lock().unwrap().fans.get(&f.id).cloned().unwrap_or_default();
+    let names: Vec<&str> = fans::MODES.iter().map(|(_, n)| *n).collect();
+    let dd = gtk::DropDown::from_strings(&names);
+    dd.add_css_class("hl-fan-mode");
+    dd.set_selected(fans::MODES.iter().position(|(m, _)| *m == cur.mode).unwrap_or(0) as u32);
+    b.append(&dd);
+
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, f.min_duty as f64, 100.0, 1.0);
+    scale.set_value(cur.duty.max(f.min_duty) as f64);
+    scale.set_draw_value(true);
+    scale.set_value_pos(gtk::PositionType::Right);
+    scale.set_visible(cur.mode == fans::Mode::Fixed);
+    b.append(&scale);
+
+    let temps = e.state.lock().unwrap().temps.clone();
+    let mut keys: Vec<String> = vec!["cpu".into()];
+    if fans::pick(&temps, "gpu").is_some() {
+        keys.push("gpu".into());
+    }
+    if fans::pick(&temps, "liquid").is_some() {
+        keys.push("liquid".into());
+    }
+    keys.extend(temps.iter().map(|t| t.id.clone()));
+    let shown: Vec<String> = keys.iter().map(|k| format!("follow {}", sensor_name(k, &temps))).collect();
+    let refs: Vec<&str> = shown.iter().map(String::as_str).collect();
+    let sensor = gtk::DropDown::from_strings(&refs);
+    let def = if cur.sensor.is_empty() { fans::default_sensor(f.pump, &temps).to_owned() } else { cur.sensor.clone() };
+    sensor.set_selected(keys.iter().position(|k| *k == def).unwrap_or(0) as u32);
+    let curve = |m: fans::Mode| matches!(m, fans::Mode::Silent | fans::Mode::Balanced | fans::Mode::Performance);
+    sensor.set_visible(curve(cur.mode));
+    b.append(&sensor);
+
+    let id = f.id.clone();
+    dd.connect_selected_notify({
+        let (e, id, scale, sensor, follow) = (e.clone(), id.clone(), scale.clone(), sensor.clone(), follow.clone());
+        move |dd| {
+            let mode = fans::MODES[dd.selected() as usize].0;
+            e.update(|c| c.fans.entry(id.clone()).or_default().mode = mode);
+            scale.set_visible(mode == fans::Mode::Fixed);
+            sensor.set_visible(curve(mode));
+            if !curve(mode) {
+                follow.set_visible(false);
+            }
+        }
+    });
+    scale.connect_value_changed({
+        let (e, id) = (e.clone(), id.clone());
+        move |s| {
+            let v = s.value().round() as u8;
+            e.update(|c| c.fans.entry(id.clone()).or_default().duty = v);
+        }
+    });
+    sensor.connect_selected_notify({
+        let e = e.clone();
+        move |dd| {
+            let k = keys[dd.selected() as usize].clone();
+            e.update(|c| c.fans.entry(id.clone()).or_default().sensor = k);
+        }
+    });
+    b.upcast()
+}
+
+/// A fan (or pump) spinning at its real speed, slowed down so the eye can follow.
+fn fan_art(e: &Engine, id: &str, pump: bool) -> gtk::DrawingArea {
+    let a = gtk::DrawingArea::new();
+    a.set_content_width(56);
+    a.set_content_height(56);
+    let state = e.state.clone();
+    let id = id.to_owned();
+    let spin = Rc::new(Cell::new((0.0f64, now())));
+    a.set_draw_func(move |_, cr, w, h| {
+        let rpm = state.lock().unwrap().fans.iter().find(|f| f.id == id).map_or(0, |f| f.rpm) as f64;
+        let (mut angle, last) = spin.get();
+        let t = now();
+        // 1500 rpm shows as about one turn a second
+        angle += (t - last) * rpm / 1500.0 * std::f64::consts::TAU;
+        spin.set((angle % std::f64::consts::TAU, t));
+
+        let (ghost, _) = INK.with(|i| *i.borrow());
+        let (accent, fg, faint) = INK2.with(|i| *i.borrow());
+        let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+        let r = w.min(h) as f64 / 2.0 - 2.0;
+        let set = |c: Rgb, a: f64| {
+            let (r, g, b) = c.f();
+            cr.set_source_rgba(r, g, b, a);
+        };
+        // frame
+        set(ghost, 1.0);
+        cr.set_line_width(1.0);
+        if pump {
+            cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+        } else {
+            let k = 8.0;
+            cr.new_sub_path();
+            cr.arc(cx + r - k, cy - r + k, k, -std::f64::consts::FRAC_PI_2, 0.0);
+            cr.arc(cx + r - k, cy + r - k, k, 0.0, std::f64::consts::FRAC_PI_2);
+            cr.arc(cx - r + k, cy + r - k, k, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+            cr.arc(cx - r + k, cy - r + k, k, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+            cr.close_path();
+        }
+        let _ = cr.stroke();
+        set(ghost, 0.6);
+        cr.arc(cx, cy, r * 0.86, 0.0, std::f64::consts::TAU);
+        let _ = cr.stroke();
+        // blades
+        let blades = if pump { 3 } else { 7 };
+        let color = if rpm > 0.0 { accent } else { faint };
+        for i in 0..blades {
+            let a0 = angle + i as f64 / blades as f64 * std::f64::consts::TAU;
+            cr.save().ok();
+            cr.translate(cx, cy);
+            cr.rotate(a0);
+            cr.move_to(r * 0.2, 0.0);
+            cr.curve_to(r * 0.45, -r * 0.32, r * 0.78, -r * 0.30, r * 0.8, -r * 0.05);
+            cr.curve_to(r * 0.62, r * 0.05, r * 0.42, r * 0.08, r * 0.2, 0.0);
+            cr.close_path();
+            set(color, if rpm > 0.0 { 0.85 } else { 0.5 });
+            let _ = cr.fill();
+            cr.restore().ok();
+        }
+        // hub
+        set(fg, 0.9);
+        cr.arc(cx, cy, r * 0.2, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
     });
     live(&a);
     a

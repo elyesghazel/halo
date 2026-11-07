@@ -6,6 +6,7 @@ mod config;
 mod devices;
 mod effects;
 mod engine;
+mod fans;
 mod hid;
 mod setup;
 mod theme;

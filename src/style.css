@@ -136,3 +136,16 @@ window.halo scale trough { background: @ghost; min-height: 3px; border-radius: 2
 window.halo scale highlight { background: @accent; border-radius: 2px; }
 window.halo scale slider { background: @fg; border: none; box-shadow: none; min-width: 14px; min-height: 14px; border-radius: 999px; }
 window.halo scale value { color: @muted; min-width: 34px; margin-left: 6px; }
+
+/* ── fans ─────────────────────────────── */
+.hl-temp { border: 1px solid alpha(@ghost, 0.8); border-radius: 10px; padding: 10px 14px; min-width: 120px; }
+.hl-temp-value { font-size: 17pt; font-weight: bold; }
+label.hl-cool { color: @fg; }
+label.hl-warm { color: #fab387; }
+label.hl-hot { color: #f38ba8; }
+.hl-fan { border: 1px solid alpha(@ghost, 0.8); border-radius: 10px; padding: 14px 16px; }
+.hl-fan-rpm { font-size: 15pt; font-weight: bold; color: @fg; }
+window.halo .hl-fan dropdown > button { min-width: 0; }
+window.halo .hl-zone dropdown > button { min-width: 300px; }
+window.halo popover listview, window.halo popover list, window.halo popover scrolledwindow { background: none; color: @fg; }
+window.halo popover listview > row:hover { background: @hover; }

@@ -5,11 +5,15 @@
 //! LEDs per report (0x32 ch start count plane values...), then commit (0x33 0xff). Without a
 //! commit for a few seconds the device goes back to its stored hardware effect, so `keepalive`
 //! commits every 2 s. The channel can't tell how many LEDs hang on it: the user says.
+//!
+//! Fans (Commander PRO and 1000D only): `0x20` gives the six fan modes (0 = nothing plugged in),
+//! `0x21 n` a fan's rpm, `0x23 n duty` sets a fixed duty in percent. `0x10` says which of the
+//! four temperature probes are connected, `0x11 n` reads one in 1/100 °C.
 
 use std::io;
 use std::time::{Duration, Instant};
 
-use super::{Driver, Shape, ZoneInfo};
+use super::{Cooling, Driver, FanInfo, Shape, ZoneInfo};
 use crate::color::Rgb;
 use crate::hid::{Device, Node};
 
@@ -24,6 +28,10 @@ pub struct LightingNode {
     firmware: String,
     channels: u8,
     last_commit: Instant,
+    path: String,
+    /// Fan header numbers with something plugged in.
+    fans: Vec<u8>,
+    probes: Vec<u8>,
 }
 
 impl LightingNode {
@@ -37,10 +45,21 @@ impl LightingNode {
             firmware: String::new(),
             channels,
             last_commit: Instant::now(),
+            path: node.dev.display().to_string(),
+            fans: Vec::new(),
+            probes: Vec::new(),
         };
         if let Some(r) = me.cmd(&[0x02])? {
             if r.len() >= 4 {
                 me.firmware = format!("firmware {}.{}.{}", r[1], r[2], r[3]);
+            }
+        }
+        if name.contains("Commander") || name.contains("1000D") {
+            if let Some(r) = me.cmd(&[0x20])? {
+                me.fans = (0..6u8).filter(|&i| r.get(1 + i as usize).is_some_and(|&m| m == 1 || m == 2)).collect();
+            }
+            if let Some(r) = me.cmd(&[0x10])? {
+                me.probes = (0..4u8).filter(|&i| r.get(1 + i as usize).is_some_and(|&c| c == 1)).collect();
             }
         }
         Ok(me)
@@ -50,6 +69,8 @@ impl LightingNode {
     fn cmd(&mut self, body: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let mut buf = vec![0u8; 1 + body.len()];
         buf[1..].copy_from_slice(body);
+        // the kernel driver talks to it too; don't take its answers for ours
+        self.dev.drain();
         self.dev.write(&buf, LEN)?;
         self.dev.read(Duration::from_millis(15))
     }
@@ -110,5 +131,35 @@ impl Driver for LightingNode {
             self.commit()?;
         }
         Ok(())
+    }
+
+    fn location(&self) -> String {
+        self.path.clone()
+    }
+
+    fn fans(&self) -> Vec<FanInfo> {
+        self.fans.iter().map(|n| FanInfo { label: format!("Fan {}", n + 1), pump: false, min_duty: 20 }).collect()
+    }
+
+    fn cooling(&mut self) -> io::Result<Cooling> {
+        let mut c = Cooling::default();
+        for n in self.fans.clone() {
+            let rpm = self.cmd(&[0x21, n])?.filter(|r| r.len() >= 3).map(|r| u16::from_be_bytes([r[1], r[2]]) as u32).unwrap_or(0);
+            c.fans.push((rpm, None));
+        }
+        for n in self.probes.clone() {
+            if let Some(r) = self.cmd(&[0x11, n])?.filter(|r| r.len() >= 3) {
+                let t = u16::from_be_bytes([r[1], r[2]]) as f64 / 100.0;
+                if (1.0..=120.0).contains(&t) {
+                    c.temps.push((format!("Probe {}", n + 1), t));
+                }
+            }
+        }
+        Ok(c)
+    }
+
+    fn set_fan(&mut self, fan: usize, duty: u8) -> io::Result<()> {
+        let n = *self.fans.get(fan).ok_or(io::ErrorKind::NotFound)?;
+        self.cmd(&[0x23, n, duty.min(100)]).map(|_| ())
     }
 }

@@ -13,6 +13,8 @@
 - **Live picture of your PC.** Every fan, pump ring and strip is drawn with its LEDs, showing exactly what the real ones show.
 - **Effects in sync everywhere:** Static, Gradient, Breathing, Rainbow, Spectrum, Wave, Chase, Off. Pick colors, speed and brightness for everything at once, or give any zone its own.
 - **Say what's plugged in.** Corsair channels and ARGB headers can't tell how many LEDs hang on them, so you add your fans and strips from a list (LL120, QL120, SP120, HD120, ML PRO, LED strips, generic ARGB fans) or by count. NZXT devices report theirs.
+- **Fans and temperatures.** One page with every fan the system sees (Corsair, NZXT, mainboard, GPU), spinning at their real speed, plus CPU, GPU and liquid temperatures. Fans on a Commander PRO and the pump on a Kraken can be set: Silent, Balanced, Performance, Full speed or a fixed percentage, following the CPU, GPU or liquid temperature. They stay on Auto (untouched) until you pick something.
+- **Everything else through OpenRGB.** If OpenRGB's SDK server is running, halo picks up every device OpenRGB knows (RAM, GPUs, Gigabyte and MSI boards, keyboards, mice) and runs the same effects on them, in sync. Devices halo drives itself are skipped there, so nothing gets two masters.
 - **Runs in the background.** Closing the window keeps the lights going; halo starts with your desktop (GNOME, KDE, Hyprland and anything with XDG autostart).
 - **Command line** for scripts and keybinds: `halo set static ff0000`, `halo off`, `halo brightness 40`.
 
@@ -20,13 +22,16 @@
 
 | Brand | Devices |
 |---|---|
-| Corsair | Commander PRO, Lighting Node PRO, Lighting Node CORE, LS100 Lighting Kit, Obsidian 1000D |
-| NZXT | Kraken X53 / X63 / X73 (pump ring, logo, RGB header), Smart Device V2, RGB & Fan Controller, RGB Controller, HUE 2, HUE 2 Ambient |
+| Corsair | Commander PRO (LEDs, fan speeds, temperature probes), Lighting Node PRO, Lighting Node CORE, LS100 Lighting Kit, Obsidian 1000D |
+| Anything OpenRGB supports | through its SDK server: start OpenRGB, then SDK Server > Start Server (or run `openrgb --server`) |
+| NZXT | Kraken X53 / X63 / X73 (pump ring, logo, RGB header, pump speed), Kraken X42 / X52 / X62 / X72 (ring, logo, pump and fan speed; untested), Smart Device V2, RGB & Fan Controller, RGB Controller, HUE 2, HUE 2 Ambient |
 | ASUS | Aura mainboards (ROG / TUF / Prime, B450 to X870): the board's LEDs and its ARGB headers |
 
-halo talks to them as plain USB HID devices through `/dev/hidraw`, using the protocols OpenRGB and [liquidctl](https://github.com/liquidctl/liquidctl) documented. It runs fine next to the `corsair-cpro` and `nzxt-kraken3` kernel drivers, so your fan and temperature sensors keep working.
+halo talks to them as plain USB HID devices through `/dev/hidraw`, using the protocols OpenRGB and [liquidctl](https://github.com/liquidctl/liquidctl) documented. It works alongside the `corsair-cpro` and `nzxt-kraken3` kernel drivers, so other tools reading those sensors keep working.
 
-Not yet: RAM sticks and GPUs (they sit on SMBus/I²C, which needs a kernel module and root), keyboards and mice. If you have a device you'd like supported, open an issue with `halo list` and `lsusb` output.
+RAM sticks and GPUs sit on SMBus/I²C, which needs root and a kernel module; halo leaves that to OpenRGB and talks to it instead. If you'd like a device supported directly, open an issue with `halo list` and `lsusb` output.
+
+Mainboard fan headers show up when your board's sensor driver is loaded (`nct6775`, `it87`, `asus-ec-sensors`...). halo reads them but leaves their speed to the BIOS.
 
 ## Install
 
@@ -59,7 +64,7 @@ halo setup
 
 Open **Halo** from your launcher. The first page sets the lighting for every device. Each device has its own page with its zones: add what's plugged into a Corsair channel or ARGB header (in chain order, starting at the controller), or switch on **Own lighting** to give that zone a different effect.
 
-Closing the window keeps halo running so animations keep going and Corsair controllers don't fall back to their stored effect. **Setup > Stop** quits it.
+Closing the window keeps halo running so animations keep going and Corsair controllers don't fall back to their stored effect. **Setup > Stop** quits it; fans halo was steering are left at a safe 70% (pumps 80%), since the devices keep the last speed they got.
 
 ```text
 halo                      open the window (starts halo if it isn't running)

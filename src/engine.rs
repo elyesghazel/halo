@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::color::Rgb;
 use crate::config::{self, Config, Part, PartKind, UNSET_LEDS};
-use crate::devices::{self, Blocked, Driver, Shape, ZoneInfo};
+use crate::devices::{self, Blocked, Driver, FanInfo, Shape, ZoneInfo};
+use crate::fans::{self, Fan, Temp};
 
 #[derive(Clone, Debug)]
 pub struct ZoneView {
@@ -40,11 +41,17 @@ pub struct State {
     pub generation: u64,
     pub scanned: bool,
     pub last_error: Option<String>,
+    pub fans: Vec<Fan>,
+    pub temps: Vec<Temp>,
+    /// An OpenRGB server is connected.
+    pub openrgb: bool,
 }
 
 enum Msg {
     Changed,
     Rescan,
+    /// Leave the fans at a safe speed before quitting; answers when done.
+    Shutdown(Sender<()>),
 }
 
 #[derive(Clone)]
@@ -84,6 +91,7 @@ pub fn layout(info: &ZoneInfo, parts: &[Part]) -> Vec<f64> {
 struct Open {
     driver: Box<dyn Driver>,
     zones: Vec<ZoneInfo>,
+    fans: Vec<FanInfo>,
     /// What was last sent per zone, and when.
     sent: Vec<(Vec<Rgb>, Instant)>,
 }
@@ -121,6 +129,15 @@ impl Engine {
         let _ = self.tx.send(Msg::Rescan);
     }
 
+    /// Before quitting: fans halo was steering go to a safe fixed speed, since the devices
+    /// keep the last one they got.
+    pub fn shutdown(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Msg::Shutdown(tx)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
+
     fn run(&self, rx: Receiver<Msg>, demo: bool) {
         let t0 = Instant::now();
         let mut open: Vec<Open> = Vec::new();
@@ -128,6 +145,8 @@ impl Engine {
         let mut last_keepalive = Instant::now();
         let mut rescan = true;
         let mut buf = Vec::new();
+        // fan id -> (duty last set, when)
+        let mut fan_set: HashMap<String, (u8, Instant)> = HashMap::new();
 
         loop {
             // find devices: at the start, when asked, and every few seconds while some are blocked
@@ -142,13 +161,21 @@ impl Engine {
                     (Vec::new(), Vec::new())
                 } else {
                     let keys: Vec<String> = open.iter().map(|o| o.driver.key()).collect();
-                    devices::detect(&keys)
+                    let (mut found, blocked) = devices::detect(&keys);
+                    if self.cfg.lock().unwrap().openrgb {
+                        let locs: Vec<String> = open.iter().chain(&[]).map(|o| o.driver.location()).chain(found.iter().map(|d| d.location())).collect();
+                        let bridged = devices::openrgb::detect(&locs, &keys);
+                        self.state.lock().unwrap().openrgb |= !bridged.is_empty();
+                        found.extend(bridged);
+                    }
+                    (found, blocked)
                 };
                 let changed = !found.is_empty() || self.state.lock().unwrap().blocked.len() != blocked.len();
                 for driver in found {
                     let zones = driver.zones();
+                    let fans = driver.fans();
                     let sent = zones.iter().map(|_| (Vec::new(), Instant::now())).collect();
-                    open.push(Open { driver, zones, sent });
+                    open.push(Open { driver, zones, fans, sent });
                 }
                 let mut st = self.state.lock().unwrap();
                 st.blocked = blocked;
@@ -218,6 +245,7 @@ impl Engine {
             }
             if keepalive {
                 last_keepalive = Instant::now();
+                self.cooling(&mut open, &cfg, &mut fan_set);
             }
             for di in failed.into_iter().rev() {
                 open.remove(di);
@@ -239,10 +267,90 @@ impl Engine {
             let wait = if animated { Duration::from_millis(33) } else { Duration::from_millis(500) };
             match rx.recv_timeout(wait) {
                 Ok(Msg::Rescan) => rescan = true,
+                Ok(Msg::Shutdown(done)) => {
+                    for o in open.iter_mut() {
+                        let key = o.driver.key();
+                        for i in 0..o.fans.len() {
+                            if fan_set.contains_key(&format!("{key}/f{i}")) {
+                                let safe = if o.fans[i].pump { 80 } else { 70 };
+                                let _ = o.driver.set_fan(i, safe);
+                            }
+                        }
+                    }
+                    let _ = done.send(());
+                    return;
+                }
                 Ok(Msg::Changed) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
+    }
+}
+
+impl Engine {
+    /// Reads every fan and temperature, and steers the fans that have a mode set.
+    fn cooling(&self, open: &mut [Open], cfg: &Config, fan_set: &mut HashMap<String, (u8, Instant)>) {
+        let mut fans = Vec::new();
+        let mut temps = Vec::new();
+        let mut skip: Vec<&str> = Vec::new();
+        for o in open.iter_mut() {
+            let key = o.driver.key();
+            if key.starts_with("1b1c:") {
+                skip.push("corsaircpro");
+            }
+            if key.starts_with("1e71:") {
+                // nzxt-kraken3 names its hwmon after the model
+                skip.extend(["kraken3", "kraken2", "nzxtkraken3", "x53", "z53", "kraken2023", "nzxtsmart2"]);
+            }
+            let name = o.driver.name();
+            let c = o.driver.cooling().unwrap_or_default();
+            for (i, info) in o.fans.iter().enumerate() {
+                let id = format!("{key}/f{i}");
+                let (rpm, duty) = c.fans.get(i).copied().unwrap_or((0, None));
+                fans.push(Fan {
+                    id: id.clone(),
+                    device: name.clone(),
+                    label: info.label.clone(),
+                    rpm,
+                    duty: duty.or(fan_set.get(&id).map(|d| d.0)),
+                    pump: info.pump,
+                    controllable: true,
+                    min_duty: info.min_duty,
+                });
+            }
+            for (label, c) in c.temps {
+                temps.push(Temp { id: format!("{key}/t:{label}"), device: name.clone(), label, celsius: c });
+            }
+        }
+        let (hw_fans, hw_temps) = fans::hwmon(&skip);
+        fans.extend(hw_fans);
+        temps.extend(hw_temps);
+
+        for o in open.iter_mut() {
+            let key = o.driver.key();
+            for i in 0..o.fans.len() {
+                let id = format!("{key}/f{i}");
+                let Some(fc) = cfg.fans.get(&id) else { continue };
+                let Some(fan) = fans.iter().find(|f| f.id == id) else { continue };
+                let Some(duty) = fans::target(fc, fan, &temps) else {
+                    fan_set.remove(&id);
+                    continue;
+                };
+                // small steps are noise; resend now and then in case the device reset
+                let due = fan_set.get(&id).is_none_or(|(d, t)| d.abs_diff(duty) >= 2 || t.elapsed() > Duration::from_secs(30));
+                if due {
+                    match o.driver.set_fan(i, duty) {
+                        Ok(()) => {
+                            fan_set.insert(id, (duty, Instant::now()));
+                        }
+                        Err(e) => eprintln!("halo: {} {}: {e}", o.driver.name(), o.fans[i].label),
+                    }
+                }
+            }
+        }
+        let mut st = self.state.lock().unwrap();
+        st.fans = fans;
+        st.temps = temps;
     }
 }
 

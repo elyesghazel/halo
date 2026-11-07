@@ -5,7 +5,9 @@
 pub mod aura;
 pub mod corsair;
 pub mod demo;
+pub mod kraken2;
 pub mod nzxt;
+pub mod openrgb;
 
 use std::io;
 
@@ -49,12 +51,43 @@ pub trait Driver: Send {
     fn keepalive(&mut self) -> io::Result<()> {
         Ok(())
     }
+    /// The /dev/hidraw node, so the OpenRGB bridge can skip what halo already drives.
+    fn location(&self) -> String {
+        String::new()
+    }
+    /// Fans and pumps halo can read and set.
+    fn fans(&self) -> Vec<FanInfo> {
+        Vec::new()
+    }
+    /// Current speeds (same order as `fans`) and temperatures.
+    fn cooling(&mut self) -> io::Result<Cooling> {
+        Ok(Cooling::default())
+    }
+    fn set_fan(&mut self, _fan: usize, _duty: u8) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FanInfo {
+    pub label: String,
+    pub pump: bool,
+    pub min_duty: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Cooling {
+    /// rpm and duty per fan.
+    pub fans: Vec<(u32, Option<u8>)>,
+    /// (label, °C)
+    pub temps: Vec<(String, f64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
     CorsairLightingNode { channels: u8 },
     NzxtHue2 { channels: u8 },
+    NzxtKraken2,
     AsusAura,
 }
 
@@ -83,6 +116,7 @@ pub const SUPPORTED: &[Supported] = &[
     s(CORSAIR, 0x0c1a, "Corsair Lighting Node CORE",   CorsairLightingNode { channels: 1 }),
     s(CORSAIR, 0x0c1e, "Corsair LS100 Lighting Kit",   CorsairLightingNode { channels: 1 }),
     s(CORSAIR, 0x1d00, "Corsair Obsidian 1000D",       CorsairLightingNode { channels: 2 }),
+    s(NZXT,    0x170e, "NZXT Kraken X (X42/X52/X62/X72)", NzxtKraken2),
     s(NZXT,    0x2007, "NZXT Kraken X3",               NzxtHue2 { channels: 3 }),
     s(NZXT,    0x2014, "NZXT Kraken X3 RGB",           NzxtHue2 { channels: 3 }),
     s(NZXT,    0x2001, "NZXT Hue 2",                   NzxtHue2 { channels: 4 }),
@@ -142,6 +176,7 @@ pub fn detect(skip: &[String]) -> (Vec<Box<dyn Driver>>, Vec<Blocked>) {
         let result: io::Result<Box<dyn Driver>> = match sup.family {
             CorsairLightingNode { channels } => corsair::LightingNode::open(&node, sup.name, channels).map(|d| Box::new(d) as _),
             NzxtHue2 { channels } => nzxt::Hue2::open(&node, sup.name, channels).map(|d| Box::new(d) as _),
+            NzxtKraken2 => kraken2::Kraken2::open(&node, sup.name).map(|d| Box::new(d) as _),
             AsusAura => aura::Aura::open(&node, sup.name).map(|d| Box::new(d) as _),
         };
         match result {
