@@ -165,11 +165,11 @@ fn build(app: &gtk::Application, engine: Engine) {
     side.add_css_class("hl-side");
     let brand = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     brand.add_css_class("hl-brand");
-    let caret = gtk::Label::new(Some("❯"));
-    caret.add_css_class("caret");
+    let mark = logo(&engine, 26);
+    mark.add_css_class("hl-logo");
     let name = gtk::Label::new(Some("halo"));
     name.add_css_class("hl-brand-name");
-    brand.append(&caret);
+    brand.append(&mark);
     brand.append(&name);
     side.append(&brand);
     let tag = label("RGB for the whole PC", &["hl-tagline"]);
@@ -281,9 +281,11 @@ fn rebuild(win: &Rc<Win>, keep: Option<String>) {
         pages.push(String::new());
     }
 
-    win.list.append(&side_row("\u{f013}", "Setup", None, None));
-    pages.push("setup".to_owned());
-    add_page("setup", setup_page(win, &devices, &blocked));
+    let attention = blocked.len() + usize::from(setup::access_outdated());
+    let sub = (attention > 0).then(|| format!("{attention} to look at"));
+    win.list.append(&side_row("\u{f013}", "Settings", sub.as_deref(), None));
+    pages.push("settings".to_owned());
+    add_page("settings", settings_page(win, &devices, &blocked));
 
     *win.pages.borrow_mut() = pages;
     // HALO_PAGE=fans etc.: open on that page, for screenshots
@@ -372,8 +374,11 @@ fn label(text: &str, classes: &[&str]) -> gtk::Label {
 fn all_page(win: &Rc<Win>, devices: &[crate::engine::DeviceView], blocked: &[devices::Blocked], scanned: bool) -> gtk::Widget {
     let p = page();
 
-    if blocked.iter().any(|b| b.permission) {
+    if blocked.iter().any(|b| b.permission) || setup::access_outdated() {
         p.append(&access_banner(win, blocked));
+    }
+    for b in blocked.iter().filter(|b| b.stuck) {
+        p.append(&stuck_banner(win, b));
     }
 
     p.append(&head("Lighting"));
@@ -431,7 +436,7 @@ fn all_page(win: &Rc<Win>, devices: &[crate::engine::DeviceView], blocked: &[dev
         } else if !blocked.is_empty() {
             "Found your devices, but halo can't talk to them yet. Allow access above.".to_owned()
         } else {
-            "No supported RGB devices found. See Setup for the list of what halo knows.".to_owned()
+            "No supported RGB devices found. Settings lists what halo knows.".to_owned()
         };
         stage.insert(&label(&msg, &["hl-dim"]), -1);
     }
@@ -446,15 +451,51 @@ fn access_banner(win: &Rc<Win>, blocked: &[devices::Blocked]) -> gtk::Widget {
     let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
     text.set_hexpand(true);
     let n = blocked.iter().filter(|b| b.permission).count();
-    text.append(&label(&format!("Found {n} device{} halo isn't allowed to use yet", if n == 1 { "" } else { "s" }), &["hl-setting-title"]));
-    text.append(&label("One click: it adds a small udev rule so your user can talk to them. Asks for your password once.", &["hl-help"]));
+    if n == 0 {
+        text.append(&label("halo's device access needs an update", &["hl-setting-title"]));
+        text.append(&label("This version can also wake up a controller that stopped answering. Asks for your password once.", &["hl-help"]));
+    } else {
+        text.append(&label(&format!("Found {n} device{} halo isn't allowed to use yet", if n == 1 { "" } else { "s" }), &["hl-setting-title"]));
+        text.append(&label("One click: it adds a small udev rule so your user can talk to them. Asks for your password once.", &["hl-help"]));
+    }
     b.append(&text);
     b.append(&access_button(win));
     b.upcast()
 }
 
+/// A device that's plugged in but stopped answering.
+fn stuck_banner(win: &Rc<Win>, b: &devices::Blocked) -> gtk::Widget {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    row.add_css_class("hl-banner");
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    text.set_hexpand(true);
+    text.append(&label(&format!("{} isn't answering", b.name), &["hl-setting-title"]));
+    text.append(&label(
+        "Its firmware hung. halo resets it over USB by itself; if it stays like this, switch the PC fully off (power supply too) for ten seconds.",
+        &["hl-help"],
+    ));
+    row.append(&text);
+    row.append(&reset_button(win, &b.key));
+    row.upcast()
+}
+
+fn reset_button(win: &Rc<Win>, key: &str) -> gtk::Button {
+    let btn = gtk::Button::with_label("Reset now");
+    btn.set_valign(gtk::Align::Center);
+    btn.connect_clicked({
+        let e = win.engine.clone();
+        let key = key.to_owned();
+        move |btn| {
+            btn.set_sensitive(false);
+            btn.set_label("Resetting…");
+            e.reset(&key);
+        }
+    });
+    btn
+}
+
 fn access_button(win: &Rc<Win>) -> gtk::Button {
-    let btn = gtk::Button::with_label("Allow access");
+    let btn = gtk::Button::with_label(if setup::access_outdated() { "Update access" } else { "Allow access" });
     btn.add_css_class("suggested-action");
     btn.set_valign(gtk::Align::Center);
     btn.connect_clicked({
@@ -731,22 +772,26 @@ fn parts_editor(e: &Engine, z: &ZoneView, on_change: impl Fn(&ZoneView) + 'stati
     b.upcast()
 }
 
-fn setup_page(win: &Rc<Win>, devices: &[crate::engine::DeviceView], blocked: &[devices::Blocked]) -> gtk::Widget {
+fn settings_page(win: &Rc<Win>, devices: &[crate::engine::DeviceView], blocked: &[devices::Blocked]) -> gtk::Widget {
     let p = page();
     let e = &win.engine;
 
-    p.append(&head("Device access"));
+    // ── devices ──
+    p.append(&head("Devices"));
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     row.add_css_class("hl-setting");
     let txt = gtk::Box::new(gtk::Orientation::Vertical, 2);
     txt.set_hexpand(true);
     let need = blocked.iter().filter(|b| b.permission).count();
+    let outdated = setup::access_outdated();
     let (status, class) = if need > 0 {
         (format!("{need} device{} waiting for access", if need == 1 { "" } else { "s" }), "warn")
+    } else if outdated {
+        ("Access rule from an older halo".to_owned(), "warn")
     } else if setup::access_installed() || !devices.is_empty() {
-        ("Ready".to_owned(), "ok")
+        ("Access: ready".to_owned(), "ok")
     } else {
-        ("Not set up yet".to_owned(), "warn")
+        ("Access: not set up yet".to_owned(), "warn")
     };
     txt.append(&label(&status, &[class]));
     txt.append(&label(
@@ -754,7 +799,7 @@ fn setup_page(win: &Rc<Win>, devices: &[crate::engine::DeviceView], blocked: &[d
         &["hl-help"],
     ));
     row.append(&txt);
-    if need > 0 {
+    if need > 0 || outdated {
         row.append(&access_button(win));
     }
     p.append(&row);
@@ -776,26 +821,81 @@ fn setup_page(win: &Rc<Win>, devices: &[crate::engine::DeviceView], blocked: &[d
         let t = label(&b.name, &["hl-setting-title"]);
         t.set_hexpand(true);
         r.append(&t);
-        r.append(&label(if b.permission { "no access yet" } else { &b.error }, &["hl-dim"]));
+        let why = if b.permission {
+            "no access yet".to_owned()
+        } else if b.stuck {
+            "not answering".to_owned()
+        } else {
+            b.error.clone()
+        };
+        let w = label(&why, &["hl-dim"]);
+        w.set_valign(gtk::Align::Center);
+        r.append(&w);
+        if b.stuck {
+            r.append(&reset_button(win, &b.key));
+        }
         p.append(&r);
     }
+    let rescan = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    rescan.add_css_class("hl-setting");
+    let txt = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    txt.set_hexpand(true);
+    txt.append(&label("Look for devices", &["hl-setting-title"]));
+    txt.append(&label("halo checks every few seconds by itself. Plugged something in? This looks right away.", &["hl-help"]));
+    rescan.append(&txt);
+    let btn = gtk::Button::with_label("Look now");
+    btn.set_valign(gtk::Align::Center);
+    btn.connect_clicked({
+        let e = e.clone();
+        move |_| e.rescan()
+    });
+    rescan.append(&btn);
+    p.append(&rescan);
     if let Some(err) = e.state.lock().unwrap().last_error.clone() {
         p.append(&label(&format!("Last problem: {err}"), &["hl-help"]));
     }
 
+    // ── more devices ──
+    p.append(&head("OpenRGB"));
+    let connected = e.state.lock().unwrap().openrgb;
+    p.append(&setting_switch(
+        "Use devices from OpenRGB",
+        if connected {
+            "Connected to OpenRGB's SDK server: its devices run halo's effects too."
+        } else {
+            "RAM, GPUs and boards halo can't drive itself. Start OpenRGB with its SDK server (openrgb --server) and they show up here."
+        },
+        e.cfg.lock().unwrap().openrgb,
+        {
+            let e = e.clone();
+            move |on| {
+                e.update(|c| c.openrgb = on);
+                e.rescan();
+            }
+        },
+    ));
+
+    // ── running ──
     p.append(&head("Running"));
-    let auto = setting_switch("Start with the desktop", "Runs in the background from login, so the lights are right without opening this window.", setup::autostart(), |on| {
-        if let Err(e) = setup::set_autostart(on) {
-            eprintln!("halo: autostart: {e}");
-        }
-    });
-    p.append(&auto);
+    p.append(&setting_switch(
+        "Start with the desktop",
+        "Runs in the background from login, so the lights are right without opening this window.",
+        setup::autostart(),
+        |on| {
+            if let Err(e) = setup::set_autostart(on) {
+                eprintln!("halo: autostart: {e}");
+            }
+        },
+    ));
     let stop = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     stop.add_css_class("hl-setting");
     let txt = gtk::Box::new(gtk::Orientation::Vertical, 2);
     txt.set_hexpand(true);
     txt.append(&label("Stop halo", &["hl-setting-title"]));
-    txt.append(&label("Closing the window keeps the lights going. This stops it; the devices go back to their own effects.", &["hl-help"]));
+    txt.append(&label(
+        "Closing the window keeps the lights going. This stops it: the devices go back to their own effects, fans halo steered stay at a safe 70%.",
+        &["hl-help"],
+    ));
     stop.append(&txt);
     let btn = gtk::Button::with_label("Stop");
     btn.add_css_class("destructive-action");
@@ -804,6 +904,7 @@ fn setup_page(win: &Rc<Win>, devices: &[crate::engine::DeviceView], blocked: &[d
     stop.append(&btn);
     p.append(&stop);
 
+    // ── look ──
     p.append(&head("Look"));
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     row.add_css_class("hl-setting");
@@ -838,16 +939,108 @@ fn setup_page(win: &Rc<Win>, devices: &[crate::engine::DeviceView], blocked: &[d
     row.append(&dd);
     p.append(&row);
 
-    p.append(&head("Supported"));
+    // accent: the theme's, or one of a few
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    row.add_css_class("hl-setting");
+    let txt = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    txt.set_hexpand(true);
+    txt.append(&label("Accent", &["hl-setting-title"]));
+    txt.append(&label("Titles, buttons and the selected page. The first one follows the theme.", &["hl-help"]));
+    row.append(&txt);
+    let swatches = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    swatches.set_valign(gtk::Align::Center);
+    let current = e.cfg.lock().unwrap().accent.clone();
+    let mut buttons: Vec<(gtk::Button, String)> = Vec::new();
+    let theme_accent = {
+        let mut c = e.cfg.lock().unwrap().clone();
+        c.accent.clear();
+        Rgb::parse(&theme::resolved(&c)[5]).unwrap_or_default()
+    };
+    for hex in std::iter::once("").chain(ACCENTS.iter().copied()) {
+        let c = if hex.is_empty() { theme_accent } else { Rgb::parse(hex).unwrap_or_default() };
+        let b = swatch(c, true);
+        if hex.is_empty() {
+            b.set_tooltip_text(Some("The theme's own"));
+        }
+        if current.eq_ignore_ascii_case(hex) {
+            b.add_css_class("selected");
+        }
+        buttons.push((b, hex.to_owned()));
+    }
+    let buttons = Rc::new(buttons);
+    for (b, hex) in buttons.iter() {
+        swatches.append(b);
+        b.connect_clicked({
+            let e = e.clone();
+            let hex = hex.clone();
+            let all = buttons.clone();
+            move |me| {
+                for (o, _) in all.iter() {
+                    o.remove_css_class("selected");
+                }
+                me.add_css_class("selected");
+                let hex = hex.clone();
+                e.update(|c| c.accent = hex);
+                repaint(&e.cfg.lock().unwrap());
+            }
+        });
+    }
+    row.append(&swatches);
+    p.append(&row);
+
+    // ── about ──
+    p.append(&head("About"));
+    let about = gtk::Box::new(gtk::Orientation::Horizontal, 20);
+    about.set_margin_top(8);
+    let big = logo(e, 84);
+    big.set_valign(gtk::Align::Start);
+    about.append(&big);
+    let txt = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    txt.set_hexpand(true);
+    txt.append(&label(&format!("halo {}", env!("CARGO_PKG_VERSION")), &["hl-big"]));
+    txt.append(&label("RGB lighting and fans for the whole PC. GPL-2.0-or-later. The device protocols come from OpenRGB and liquidctl.", &["hl-help"]));
     let mut seen = Vec::new();
     for s in devices::SUPPORTED {
         if !seen.contains(&s.name) {
             seen.push(s.name);
         }
     }
-    p.append(&label(&seen.join(" · "), &["hl-help"]));
-    p.append(&label(&format!("Config: {}", config::path().display()), &["hl-help"]));
+    txt.append(&label(&format!("Knows: {}, plus anything OpenRGB supports.", seen.join(" · ")), &["hl-help"]));
+    txt.append(&label(&format!("Config: {}", config::path().display()), &["hl-help"]));
+    about.append(&txt);
+    p.append(&about);
     p.upcast()
+}
+
+const ACCENTS: &[&str] = &["#b4befe", "#89b4fa", "#89dceb", "#a6e3a1", "#f9e2af", "#fab387", "#f38ba8", "#cba6f7"];
+
+/// halo's mark: a ring of LEDs showing the current lighting, live.
+fn logo(e: &Engine, size: i32) -> gtk::DrawingArea {
+    let a = gtk::DrawingArea::new();
+    a.set_content_width(size);
+    a.set_content_height(size);
+    let e = e.clone();
+    let n = 12;
+    let pos: Vec<f64> = (0..n).map(|i| i as f64 / n as f64).collect();
+    let buf = RefCell::new(Vec::new());
+    a.set_draw_func(move |_, cr, w, h| {
+        let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+        let r = cx.min(cy) * 0.72;
+        let mut lighting = e.cfg.lock().unwrap().lighting.clone();
+        if lighting.effect == Effect::Off {
+            lighting = Lighting { effect: Effect::Rainbow, ..lighting };
+        }
+        let mut buf = buf.borrow_mut();
+        lighting.render(now(), &pos, &mut buf);
+        let dot = (r * 0.17).max(1.6);
+        for (i, c) in buf.iter().enumerate() {
+            // start at the top, clockwise
+            let a = std::f64::consts::TAU * i as f64 / n as f64 - std::f64::consts::FRAC_PI_2;
+            led(cr, cx + r * a.cos(), cy + r * a.sin(), dot, *c, false);
+        }
+    });
+    live(&a);
+    a
 }
 
 fn setting_switch(title: &str, help: &str, on: bool, f: impl Fn(bool) + 'static) -> gtk::Widget {

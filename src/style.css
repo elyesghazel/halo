@@ -12,8 +12,8 @@ label { padding: 0; margin: 0; border: none; background: none; min-height: 0; }
 
 /* ── sidebar ──────────────────────────── */
 .hl-side { border-right: 1px solid @ghost; min-width: 230px; padding: 18px 0 14px; }
-.hl-brand { padding: 0 22px 4px; }
-.hl-brand .caret { color: @accent; font-weight: bold; margin-right: 10px; }
+.hl-brand { padding: 0 22px 4px 16px; }
+.hl-brand .hl-logo { margin-right: 10px; }
 .hl-brand-name { color: @fg; font-weight: bold; }
 .hl-tagline { color: @faint; padding: 0 22px 18px; font-size: 9pt; }
 .hl-side-head { color: @faint; padding: 14px 22px 6px; font-size: 9pt; }

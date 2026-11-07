@@ -64,7 +64,7 @@ halo setup
 
 Open **Halo** from your launcher. The first page sets the lighting for every device. Each device has its own page with its zones: add what's plugged into a Corsair channel or ARGB header (in chain order, starting at the controller), or switch on **Own lighting** to give that zone a different effect.
 
-Closing the window keeps halo running so animations keep going and Corsair controllers don't fall back to their stored effect. **Setup > Stop** quits it; fans halo was steering are left at a safe 70% (pumps 80%), since the devices keep the last speed they got.
+Closing the window keeps halo running so animations keep going and Corsair controllers don't fall back to their stored effect. **Settings > Stop** quits it; fans halo was steering are left at a safe 70% (pumps 80%), since the devices keep the last speed they got.
 
 ```text
 halo                      open the window (starts halo if it isn't running)
@@ -77,6 +77,8 @@ halo off                  all LEDs dark
 halo brightness <0-100>
 halo quit                 stop the running halo
 ```
+
+If a controller's firmware hangs (the Commander PRO does this when two programs talk to it at once), halo resets it over USB by itself, or with **Settings > Reset now**. If it stays stuck, switch the PC fully off, power supply included, for ten seconds.
 
 Settings live in `~/.config/halo/config.toml`. `theme` takes any zunder palette name (`graphite`, `catppuccin-mocha`, `tokyo-night`, ...) or `zunder` to follow zunder.
 
