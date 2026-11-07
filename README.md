@@ -40,26 +40,41 @@ Mainboard fan headers show up when your board's sensor driver is loaded (`nct677
 curl -fsSL https://raw.githubusercontent.com/elyesghazel/halo/main/get.sh | sh
 ```
 
-It builds halo into `~/.local/bin` and runs `halo setup`, which:
+That's all. It downloads halo (no Rust or compiler needed), installs GTK 4 if it's missing, and runs `halo setup`, which asks for your password **once** to:
 
-- adds a udev rule (`/etc/udev/rules.d/60-halo.rules`) so the person at the computer may use the supported devices (asks for your password),
-- adds **Halo** to your app launcher,
-- starts halo in the background when you log in.
+- add a udev rule (`/etc/udev/rules.d/60-halo.rules`) so the person at the computer may use the supported USB devices and the mainboard's SMBus (for RGB RAM), without running anything as root,
+- load `i2c-dev` at boot (`/etc/modules-load.d/halo.conf`), for RGB RAM.
 
-On Arch it installs GTK 4 and Rust first. Elsewhere it tells you the package command. Run the same line again to update; `… | sh -s -- --uninstall` removes it (and the rule).
+It also adds **Halo** to your app launcher and starts it in the background when you log in. Run the same line again to update; `… | sh -s -- --uninstall` removes it all again (your settings stay).
+
+Works on any x86_64 distro from about 2024 on (Arch, Fedora 40+, Ubuntu 24.04+, Debian 13, openSUSE Tumbleweed). Older or other machines build it from source automatically; `… | sh -s -- --source` forces that.
+
+### Arch (AUR)
+
+```sh
+yay -S halo-rgb
+```
+
+The package ships the udev rule itself, so there's no password prompt in halo and nothing to set up: open Halo and your devices are there.
 
 <details>
 <summary>By hand</summary>
 
 ```sh
-sudo pacman -S --needed gtk4 rust   # Arch; Debian/Ubuntu: libgtk-4-dev, Fedora: gtk4-devel
+sudo pacman -S --needed gtk4 rust   # Debian/Ubuntu: libgtk-4-dev, Fedora: gtk4-devel
 git clone https://github.com/elyesghazel/halo
 cd halo
 cargo build --release
 install -Dm755 target/release/halo ~/.local/bin/halo
 halo setup
 ```
+
+Packagers: `packaging/` has the udev rule, the modules-load file and the launcher entry; install them to `/usr/lib/udev/rules.d/`, `/usr/lib/modules-load.d/` and `/usr/share/applications/` and halo won't ask for anything. `packaging/aur/PKGBUILD` shows the whole thing.
 </details>
+
+### Releases
+
+Push a tag (`git tag v0.2.0 && git push --tags`): GitHub Actions tests, builds and attaches `halo-x86_64-linux.tar.gz` to a release, which the install line picks up.
 
 ## Using it
 
