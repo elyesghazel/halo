@@ -1,12 +1,39 @@
-<p align="center">
-  <img src="assets/halo.svg" width="128" alt="halo logo">
+<a id="readme-top"></a>
+
+<div align="center">
+
+<img src="assets/halo.svg" width="120" alt="halo logo">
+
+<h1>halo</h1>
+
+<p><b>RGB lighting and fans for the whole PC, on Linux.</b><br>Corsair, NZXT, ASUS Aura, RGB RAM and every OpenRGB device, in one GTK 4 window, in sync.<br>Inspired by <a href="https://gitlab.com/CalcProgrammer1/OpenRGB">OpenRGB</a>, in the look of <a href="https://github.com/elyesghazel/zunder">zunder</a>.</p>
+
+<p>
+  <a href="https://github.com/elyesghazel/halo/actions/workflows/ci.yml"><img alt="ci" src="https://img.shields.io/github/actions/workflow/status/elyesghazel/halo/ci.yml?style=flat-square&label=ci&logo=githubactions&logoColor=white"></a>
+  <a href="https://github.com/elyesghazel/halo/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/elyesghazel/halo?style=flat-square&logo=github&label=release&color=4c1"></a>
+  <a href="https://github.com/elyesghazel/halo/releases"><img alt="downloads" src="https://img.shields.io/github/downloads/elyesghazel/halo/total?style=flat-square&color=blue"></a>
+  <a href="https://github.com/elyesghazel/halo/blob/main/LICENSE"><img alt="license" src="https://img.shields.io/github/license/elyesghazel/halo?style=flat-square&color=lightgrey"></a>
+  <br>
+  <a href="https://www.rust-lang.org"><img alt="rust" src="https://img.shields.io/badge/rust-2024-CE422B?style=flat-square&logo=rust&logoColor=white"></a>
+  <a href="https://gtk.org"><img alt="gtk4" src="https://img.shields.io/badge/GTK-4-4A86CF?style=flat-square&logo=gtk&logoColor=white"></a>
+  <img alt="platform" src="https://img.shields.io/badge/platform-linux-FCC624?style=flat-square&logo=linux&logoColor=white">
+  <img alt="openrgb" src="https://img.shields.io/badge/OpenRGB-SDK-6E40C9?style=flat-square">
+  <a href="https://github.com/elyesghazel/halo/stargazers"><img alt="stars" src="https://img.shields.io/github/stars/elyesghazel/halo?style=flat-square&logo=github&color=yellow"></a>
 </p>
 
-<h1 align="center">halo</h1>
+<p><a href="#install"><b>Install</b></a> · <a href="#features"><b>Features</b></a> · <a href="#supported-devices"><b>Devices</b></a> · <a href="#using-it"><b>Usage</b></a> · <a href="https://github.com/elyesghazel/halo/releases"><b>Releases</b></a></p>
 
-<p align="center">RGB lighting for the whole PC on Linux: fans, AIO coolers, LED strips and mainboard LEDs from Corsair, NZXT and ASUS, in one window, with effects that run in sync across all of them. Inspired by <a href="https://gitlab.com/CalcProgrammer1/OpenRGB">OpenRGB</a>, in the look of <a href="https://github.com/elyesghazel/zunder">zunder</a>.</p>
+<a href="https://ko-fi.com/elyesghazel"><img alt="Support me on Ko-fi" src="https://ko-fi.com/img/githubbutton_sm.svg"></a>
 
-<p align="center"><b>Install:</b> <code>curl -fsSL https://raw.githubusercontent.com/elyesghazel/halo/main/get.sh | sh</code></p>
+</div>
+
+---
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/elyesghazel/halo/main/get.sh | sh
+```
+
+## Features
 
 - **Finds your devices on its own.** No drivers to pick, no config files. Plug in, open halo.
 - **One click for access.** The first time, halo asks for your password once to add a udev rule, so you can control the devices without running anything as root.
@@ -100,6 +127,22 @@ Settings live in `~/.config/halo/config.toml`. `theme` takes any zunder palette 
 
 `HALO_DEMO=1 halo` runs with pretend devices, to try it without the hardware.
 
+## Support
+
+If halo saves you time, you can [buy me a coffee on Ko-fi](https://ko-fi.com/elyesghazel). Bug reports, ideas and
+pull requests are just as welcome: [open an issue](https://github.com/elyesghazel/halo/issues/new).
+
+## Star history
+
+<a href="https://star-history.com/#elyesghazel/halo&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=elyesghazel/halo&type=Date&theme=dark">
+    <img alt="Star history chart" src="https://api.star-history.com/svg?repos=elyesghazel/halo&type=Date" width="600">
+  </picture>
+</a>
+
 ## License
 
-GPL-2.0-or-later, like OpenRGB, whose reverse-engineering made this possible.
+GPL-2.0-or-later, like OpenRGB, whose reverse-engineering made this possible. See [LICENSE](LICENSE).
+
+<div align="right"><a href="#readme-top">back to top ↑</a></div>
