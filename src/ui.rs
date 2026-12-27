@@ -2,6 +2,8 @@
 //! channels, and setup.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -26,17 +28,40 @@ thread_local! {
     static INK: RefCell<(Rgb, Rgb)> = RefCell::new((Rgb(0x34, 0x34, 0x3f), Rgb(0x0e, 0x0e, 0x14)));
     /// accent, fg, faint
     static INK2: RefCell<(Rgb, Rgb, Rgb)> = RefCell::new((Rgb(0xb4, 0xbe, 0xfe), Rgb(0xe6, 0xe6, 0xee), Rgb(0x5a, 0x5a, 0x6a)));
-    /// Everything that animates; redrawn every frame while the window is up.
-    static LIVE: RefCell<Vec<glib::WeakRef<gtk::DrawingArea>>> = const { RefCell::new(Vec::new()) };
+    /// Everything that animates; checked every frame while the window is up.
+    static LIVE: RefCell<Vec<Live>> = const { RefCell::new(Vec::new()) };
     static T0: Instant = Instant::now();
+    static GLOWS: RefCell<HashMap<u64, gtk::cairo::ImageSurface>> = RefCell::default();
 }
 
 fn now() -> f64 {
     T0.with(|t| t.elapsed().as_secs_f64())
 }
 
-fn live(area: &gtk::DrawingArea) {
-    LIVE.with(|l| l.borrow_mut().push(area.downgrade()));
+struct Live {
+    area: glib::WeakRef<gtk::DrawingArea>,
+    shows: Box<dyn Fn() -> u64>,
+    drawn: Option<u64>,
+    decor: bool,
+}
+
+fn live(area: &gtk::DrawingArea, shows: impl Fn() -> u64 + 'static) {
+    LIVE.with(|l| l.borrow_mut().push(Live { area: area.downgrade(), shows: Box::new(shows), drawn: None, decor: false }));
+}
+
+/// For drawings that are only for looks: they pause while the window is unfocused.
+fn live_decor(area: &gtk::DrawingArea, shows: impl Fn() -> u64 + 'static) {
+    LIVE.with(|l| l.borrow_mut().push(Live { area: area.downgrade(), shows: Box::new(shows), drawn: None, decor: true }));
+}
+
+fn focused(a: &gtk::DrawingArea) -> bool {
+    a.root().and_downcast::<gtk::Window>().is_some_and(|w| w.is_active())
+}
+
+fn hash(x: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    x.hash(&mut h);
+    h.finish()
 }
 
 fn repaint(cfg: &Config) {
@@ -45,6 +70,7 @@ fn repaint(cfg: &Config) {
     let get = |i: usize| Rgb::parse(&p[i]).unwrap_or_default();
     INK.with(|ink| *ink.borrow_mut() = (get(4), get(0)));
     INK2.with(|ink| *ink.borrow_mut() = (get(5), get(1), get(3)));
+    LIVE.with(|l| l.borrow_mut().iter_mut().for_each(|d| d.drawn = None));
 }
 
 pub fn run(background: bool, demo: bool) -> glib::ExitCode {
@@ -87,10 +113,15 @@ pub fn run(background: bool, demo: bool) -> glib::ExitCode {
             // one clock for every animation
             glib::timeout_add_local(Duration::from_millis(50), || {
                 LIVE.with(|l| {
-                    l.borrow_mut().retain(|w| match w.upgrade() {
+                    l.borrow_mut().retain_mut(|d| match d.area.upgrade() {
                         Some(a) => {
-                            if a.is_mapped() {
-                                a.queue_draw();
+                            let paused = d.decor && d.drawn.is_some() && !focused(&a);
+                            if a.is_mapped() && !paused {
+                                let shows = Some((d.shows)());
+                                if d.drawn != shows {
+                                    d.drawn = shows;
+                                    a.queue_draw();
+                                }
                             }
                             true
                         }
@@ -332,11 +363,12 @@ fn side_row(glyph: &str, title: &str, sub: Option<&str>, dot: Option<(Engine, St
         a.set_content_width(10);
         a.set_content_height(10);
         a.set_valign(gtk::Align::Center);
-        a.set_draw_func(move |_, cr, w, h| {
-            let c = engine.state.lock().unwrap().frames.get(&id).and_then(|f| f.first().copied()).unwrap_or_default();
-            led(cr, w as f64 / 2.0, h as f64 / 2.0, 4.0, c, false);
+        let color = Rc::new(move || engine.state.lock().unwrap().frames.get(&id).and_then(|f| f.first().copied()).unwrap_or_default());
+        a.set_draw_func({
+            let color = color.clone();
+            move |_, cr, w, h| led(cr, w as f64 / 2.0, h as f64 / 2.0, 4.0, color(), false)
         });
-        live(&a);
+        live(&a, move || hash(color()));
         b.append(&a);
     }
     let row = gtk::ListBoxRow::new();
@@ -1024,24 +1056,29 @@ fn logo(e: &Engine, size: i32) -> gtk::DrawingArea {
     let e = e.clone();
     let n = 12;
     let pos: Vec<f64> = (0..n).map(|i| i as f64 / n as f64).collect();
-    let buf = RefCell::new(Vec::new());
-    a.set_draw_func(move |_, cr, w, h| {
-        let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
-        let r = cx.min(cy) * 0.72;
+    let colors = Rc::new(move || {
         let mut lighting = e.cfg.lock().unwrap().lighting.clone();
         if lighting.effect == Effect::Off {
             lighting = Lighting { effect: Effect::Rainbow, ..lighting };
         }
-        let mut buf = buf.borrow_mut();
-        lighting.render(now(), &pos, &mut buf);
-        let dot = (r * 0.17).max(1.6);
-        for (i, c) in buf.iter().enumerate() {
-            // start at the top, clockwise
-            let a = std::f64::consts::TAU * i as f64 / n as f64 - std::f64::consts::FRAC_PI_2;
-            led(cr, cx + r * a.cos(), cy + r * a.sin(), dot, *c, false);
+        let mut out = Vec::new();
+        lighting.render(now(), &pos, &mut out);
+        out
+    });
+    a.set_draw_func({
+        let colors = colors.clone();
+        move |_, cr, w, h| {
+            let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+            let r = cx.min(cy) * 0.72;
+            let dot = (r * 0.17).max(1.6);
+            for (i, c) in colors().iter().enumerate() {
+                // start at the top, clockwise
+                let a = std::f64::consts::TAU * i as f64 / n as f64 - std::f64::consts::FRAC_PI_2;
+                led(cr, cx + r * a.cos(), cy + r * a.sin(), dot, *c, false);
+            }
         }
     });
-    live(&a);
+    live_decor(&a, move || hash(colors()));
     a
 }
 
@@ -1130,19 +1167,26 @@ fn effect_editor(e: &Engine, get: impl Fn(&Config) -> Lighting + 'static, set: i
         a.set_content_height(14);
         let st = state.clone();
         let effect = m.effect;
-        a.set_draw_func(move |_, cr, w, h| {
+        let colors = Rc::new(move || {
             let mut l = st.borrow().clone();
             l.effect = effect;
             let n = 10;
             let pos: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
             let mut out = Vec::new();
             l.render(now(), &pos, &mut out);
-            let step = w as f64 / n as f64;
-            for (i, c) in out.iter().enumerate() {
-                led(cr, step * (i as f64 + 0.5), h as f64 / 2.0, 3.6, *c, true);
+            out
+        });
+        a.set_draw_func({
+            let colors = colors.clone();
+            move |_, cr, w, h| {
+                let colors = colors();
+                let step = w as f64 / colors.len() as f64;
+                for (i, c) in colors.iter().enumerate() {
+                    led(cr, step * (i as f64 + 0.5), h as f64 / 2.0, 3.6, *c, true);
+                }
             }
         });
-        live(&a);
+        live_decor(&a, move || hash(colors()));
         inner.append(&a);
         let name = gtk::Label::new(Some(m.name));
         name.add_css_class("hl-tile-name");
@@ -1346,6 +1390,25 @@ fn swatch(c: Rgb, small: bool) -> gtk::Button {
 
 // ───────────────────────────── drawing ─────────────────────────────
 
+/// Gradients are slow to draw, so each size is drawn once and only recolored.
+fn glow(r: f64) -> Option<gtk::cairo::ImageSurface> {
+    GLOWS.with(|g| {
+        if let Some(s) = g.borrow().get(&r.to_bits()) {
+            return Some(s.clone());
+        }
+        let half = (r * 2.6).ceil() + 1.0;
+        let s = gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, half as i32 * 2, half as i32 * 2).ok()?;
+        let cr = gtk::cairo::Context::new(&s).ok()?;
+        let fade = gtk::cairo::RadialGradient::new(half, half, r * 0.4, half, half, r * 2.6);
+        fade.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 1.0);
+        fade.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0);
+        cr.set_source(&fade).ok()?;
+        cr.paint().ok()?;
+        g.borrow_mut().insert(r.to_bits(), s.clone());
+        Some(s)
+    })
+}
+
 /// One LED: a soft glow and a bright core. `dim_empty` draws black LEDs as an empty ring.
 fn led(cr: &gtk::cairo::Context, x: f64, y: f64, r: f64, c: Rgb, dim_empty: bool) {
     let (ghost, _) = INK.with(|i| *i.borrow());
@@ -1359,12 +1422,11 @@ fn led(cr: &gtk::cairo::Context, x: f64, y: f64, r: f64, c: Rgb, dim_empty: bool
         let _ = if dim_empty { cr.stroke() } else { cr.fill() };
         return;
     }
-    let glow = gtk::cairo::RadialGradient::new(x, y, r * 0.4, x, y, r * 2.6);
-    glow.add_color_stop_rgba(0.0, cr_, cg, cb, 0.55 * lum);
-    glow.add_color_stop_rgba(1.0, cr_, cg, cb, 0.0);
-    let _ = cr.set_source(&glow);
-    cr.arc(x, y, r * 2.6, 0.0, std::f64::consts::TAU);
-    let _ = cr.fill();
+    if let Some(glow) = glow(r) {
+        let half = glow.width() as f64 / 2.0;
+        cr.set_source_rgba(cr_, cg, cb, 0.55 * lum);
+        let _ = cr.mask_surface(&glow, x - half, y - half);
+    }
     // a touch of white in the middle, like a real diode
     let core = c.mix(Rgb(255, 255, 255), 0.25 * lum);
     let (r2, g2, b2) = core.f();
@@ -1459,6 +1521,14 @@ fn zone_art(e: &Engine, z: &ZoneView, k: f64) -> gtk::DrawingArea {
     a.set_halign(gtk::Align::Start);
     let id = z.id.clone();
     let state = e.state.clone();
+    let shows = {
+        let (state, id) = (state.clone(), id.clone());
+        move || {
+            let st = state.lock().unwrap();
+            let zone = st.devices.iter().flat_map(|d| d.zones.iter()).find(|z| z.id == id);
+            hash((zone.map(|z| (z.leds, &z.parts)), st.frames.get(&id)))
+        }
+    };
     let size = Rc::new(Cell::new((0, 0)));
     let resize = {
         let a = a.downgrade();
@@ -1529,7 +1599,7 @@ fn zone_art(e: &Engine, z: &ZoneView, k: f64) -> gtk::DrawingArea {
             i += n;
         }
     });
-    live(&a);
+    live(&a, shows);
     a
 }
 
@@ -1792,6 +1862,13 @@ fn fan_art(e: &Engine, id: &str, pump: bool) -> gtk::DrawingArea {
     a.set_content_height(56);
     let state = e.state.clone();
     let id = id.to_owned();
+    let shows = {
+        let (state, id) = (state.clone(), id.clone());
+        move || {
+            let spins = state.lock().unwrap().fans.iter().any(|f| f.id == id && f.rpm > 0);
+            if spins { now().to_bits() } else { 0 }
+        }
+    };
     let spin = Rc::new(Cell::new((0.0f64, now())));
     a.set_draw_func(move |_, cr, w, h| {
         let rpm = state.lock().unwrap().fans.iter().find(|f| f.id == id).map_or(0, |f| f.rpm) as f64;
@@ -1848,6 +1925,6 @@ fn fan_art(e: &Engine, id: &str, pump: bool) -> gtk::DrawingArea {
         cr.arc(cx, cy, r * 0.2, 0.0, std::f64::consts::TAU);
         let _ = cr.fill();
     });
-    live(&a);
+    live(&a, shows);
     a
 }
