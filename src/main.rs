@@ -12,6 +12,7 @@ mod i2c;
 mod setup;
 mod theme;
 mod ui;
+mod wake;
 
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
