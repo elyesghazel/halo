@@ -10,6 +10,7 @@ use crate::color::Rgb;
 use crate::config::{self, Config, Part, PartKind, UNSET_LEDS};
 use crate::devices::{self, Blocked, Driver, FanInfo, Shape, ZoneInfo};
 use crate::fans::{self, Fan, Temp};
+use crate::wake::Wake;
 
 #[derive(Clone, Debug)]
 pub struct ZoneView {
@@ -202,6 +203,7 @@ impl Engine {
         let mut open: Vec<Open> = Vec::new();
         let mut last_scan: Option<Instant> = None;
         let mut last_keepalive = Instant::now();
+        let mut wake = Wake::new();
         let mut rescan = true;
         let mut buf = Vec::new();
         // fan id -> (duty last set, when)
@@ -272,6 +274,13 @@ impl Engine {
             let cfg = self.cfg.lock().unwrap().clone();
             let t = t0.elapsed().as_secs_f64();
             let k = cfg.brightness.min(100) as f64 / 100.0;
+            if wake.woke() {
+                for o in open.iter_mut() {
+                    o.driver.woke();
+                    o.sent.iter_mut().for_each(|(colors, _)| colors.clear());
+                }
+            }
+            let settling = wake.settling();
             let mut animated = false;
             let mut frames = HashMap::new();
             let mut views = Vec::new();
@@ -285,6 +294,7 @@ impl Engine {
                 let mut err = None;
                 // slow devices skip frames; the next one catches up
                 let frame_due = o.last_frame.elapsed() >= o.min_interval;
+                let refresh = o.driver.refresh_interval();
                 for (zi, info) in o.zones.iter().enumerate() {
                     let id = zone_id(&key, zi);
                     let zc = cfg.zones.get(&id).cloned().unwrap_or_default();
@@ -294,8 +304,8 @@ impl Engine {
                     lighting.render(t, &pos, &mut buf);
                     let colors: Vec<Rgb> = buf.iter().map(|c| c.scale(k)).collect();
                     let (last, when) = &o.sent[zi];
-                    // resend now and then even when nothing changed: devices forget after sleep
-                    if err.is_none() && frame_due && (*last != colors || when.elapsed() > Duration::from_secs(5)) && !colors.is_empty() {
+                    // some devices get a resend now and then even when nothing changed
+                    if err.is_none() && frame_due && !settling && (*last != colors || refresh.is_some_and(|r| when.elapsed() > r)) && !colors.is_empty() {
                         match o.driver.set_zone(zi, &colors) {
                             Ok(()) => {
                                 o.sent[zi] = (colors.clone(), Instant::now());

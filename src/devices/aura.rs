@@ -8,7 +8,7 @@
 //! one flagged 0x80 (apply). Board LEDs use direct channel 4, the headers 0, 1, 2...
 
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{Driver, Shape, ZoneInfo};
 use crate::color::Rgb;
@@ -33,8 +33,8 @@ pub struct Aura {
     key: String,
     firmware: String,
     zones: Vec<Zone>,
-    /// When direct mode was last (re)entered; the board drops it after sleep.
-    entered: Option<Instant>,
+    /// Entering direct mode can make the LEDs blink, so only at the start and after a suspend.
+    entered: bool,
     path: String,
 }
 
@@ -83,7 +83,7 @@ impl Aura {
         dev.write(&[0xec, 0x52, 0x53, 0x00, 0x01], LEN)?;
         let product = std::fs::read_to_string("/sys/class/dmi/id/board_name").map(|s| s.trim().to_owned()).unwrap_or_default();
         let name = if product.is_empty() { name.to_owned() } else { format!("ASUS {product}") };
-        Ok(Aura { dev, name, key: node.key(), firmware, zones, entered: None, path: node.dev.display().to_string() })
+        Ok(Aura { dev, name, key: node.key(), firmware, zones, entered: false, path: node.dev.display().to_string() })
     }
 
     fn enter_direct(&mut self) -> io::Result<()> {
@@ -91,7 +91,7 @@ impl Aura {
             let fx = self.zones[i].effect;
             self.dev.write(&[0xec, 0x35, fx, 0x00, 0x00, 0xff], LEN)?;
         }
-        self.entered = Some(Instant::now());
+        self.entered = true;
         Ok(())
     }
 }
@@ -123,8 +123,19 @@ impl Driver for Aura {
             .collect()
     }
 
+    fn woke(&mut self) {
+        self.entered = false;
+    }
+    fn refresh_interval(&self) -> Option<Duration> {
+        None
+    }
+    fn keepalive(&mut self) -> io::Result<()> {
+        while self.dev.read(Duration::ZERO)?.is_some() {}
+        Ok(())
+    }
+
     fn set_zone(&mut self, zone: usize, colors: &[Rgb]) -> io::Result<()> {
-        if self.entered.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+        if !self.entered {
             self.enter_direct()?;
         }
         let direct = self.zones[zone].direct;

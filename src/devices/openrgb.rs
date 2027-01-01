@@ -21,6 +21,7 @@ const REQUEST_CONTROLLER_DATA: u32 = 1;
 const SET_CLIENT_NAME: u32 = 50;
 const UPDATE_ZONE_LEDS: u32 = 1051;
 const SET_CUSTOM_MODE: u32 = 1100;
+const UPDATE_MODE: u32 = 1101;
 
 type Conn = Arc<Mutex<TcpStream>>;
 
@@ -56,6 +57,23 @@ fn recv(s: &mut TcpStream, want: u32) -> io::Result<Vec<u8>> {
     Err(io::Error::other("no answer from OpenRGB"))
 }
 
+/// Throws away the notifications the server pushes, so the socket doesn't fill up.
+fn drain(s: &mut TcpStream) -> io::Result<()> {
+    s.set_nonblocking(true)?;
+    let mut junk = [0u8; 4096];
+    let result = loop {
+        match s.read(&mut junk) {
+            Ok(0) => break Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the OpenRGB server closed the connection")),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    s.set_nonblocking(false)?;
+    result
+}
+
 /// Reads the fields of a controller description.
 struct Cursor<'a> {
     b: &'a [u8],
@@ -89,6 +107,32 @@ pub struct Controller {
     pub location: String,
     /// (name, type, leds)
     pub zones: Vec<(String, u32, usize)>,
+    pub custom: Option<(u32, Vec<u8>)>,
+}
+
+impl Controller {
+    /// Gigabyte GPUs keep their own effect until the mode is written to them.
+    fn mode_packet(&self) -> Option<Vec<u8>> {
+        let (index, mode) = self.custom.as_ref()?;
+        let mut p = Vec::with_capacity(8 + mode.len());
+        p.extend_from_slice(&(8 + mode.len() as u32).to_le_bytes());
+        p.extend_from_slice(&index.to_le_bytes());
+        p.extend_from_slice(mode);
+        Some(p)
+    }
+
+    fn mode_saved(&self) -> bool {
+        const AUTOMATIC_SAVE: u32 = 1 << 9;
+        self.custom.as_ref().is_some_and(|(_, mode)| {
+            let mut c = Cursor { b: mode, at: 0 };
+            c.string().and_then(|_| c.u32()).and_then(|_| c.u32()).is_ok_and(|flags| flags & AUTOMATIC_SAVE != 0)
+        })
+    }
+}
+
+fn enter_direct(s: &mut TcpStream, index: u32, c: &Controller) -> io::Result<()> {
+    send(s, index, SET_CUSTOM_MODE, &[])?;
+    c.mode_packet().map_or(Ok(()), |m| send(s, index, UPDATE_MODE, &m))
 }
 
 /// Parses a REQUEST_CONTROLLER_DATA answer (protocol 0).
@@ -103,12 +147,20 @@ pub fn parse(body: &[u8]) -> io::Result<Controller> {
     let location = c.string()?;
     let modes = c.u16()?;
     let _active = c.u32()?;
-    for _ in 0..modes {
-        c.string()?;
+    let rank = |n: &str| ["Direct", "Custom", "Static"].iter().position(|m| *m == n);
+    let mut custom: Option<(usize, u32, Vec<u8>)> = None;
+    for i in 0..modes {
+        let start = c.at;
+        let mname = c.string()?;
         // value, flags, speed min/max, colors min/max, speed, direction, color mode
         c.take(9 * 4)?;
         let colors = c.u16()? as usize;
         c.take(colors * 4)?;
+        if let Some(k) = rank(&mname) {
+            if custom.as_ref().is_none_or(|(best, ..)| k < *best) {
+                custom = Some((k, i as u32, body[start..c.at].to_vec()));
+            }
+        }
     }
     let nzones = c.u16()?;
     let mut zones = Vec::new();
@@ -122,7 +174,7 @@ pub fn parse(body: &[u8]) -> io::Result<Controller> {
         c.take(matrix)?;
         zones.push((zname, ztype, count));
     }
-    Ok(Controller { kind, name, serial, location, zones })
+    Ok(Controller { kind, name, serial, location, zones, custom: custom.map(|(_, i, m)| (i, m)) })
 }
 
 pub struct Bridged {
@@ -164,8 +216,8 @@ pub fn detect(skip_locations: &[String], open: &[String]) -> Vec<Box<dyn Driver>
         if dup || open.contains(&b.key()) || b.c.zones.iter().all(|z| z.2 == 0) {
             continue;
         }
-        // direct mode, so per-LED colors show
-        if send(&mut conn.lock().unwrap(), index, SET_CUSTOM_MODE, &[]).is_ok() {
+        let ok = enter_direct(&mut conn.lock().unwrap(), index, &b.c);
+        if ok.is_ok() {
             out.push(Box::new(b));
         }
     }
@@ -185,6 +237,10 @@ impl Driver for Bridged {
     }
     fn location(&self) -> String {
         self.c.location.clone()
+    }
+    /// EVision keyboards (Redragon and others) blink on every write, even of the same colors.
+    fn refresh_interval(&self) -> Option<Duration> {
+        None
     }
 
     fn zones(&self) -> Vec<ZoneInfo> {
@@ -214,16 +270,20 @@ impl Driver for Bridged {
         }
         let mut s = self.conn.lock().unwrap();
         send(&mut s, self.index, UPDATE_ZONE_LEDS, &p)?;
-        // the server pushes notifications nobody reads; keep the socket from filling up
-        let _ = s.set_nonblocking(true);
-        let mut junk = [0u8; 4096];
-        while let Ok(n) = s.read(&mut junk) {
-            if n == 0 {
-                break;
-            }
+        drain(&mut s)
+    }
+
+    /// Gigabyte GPUs ignore colors after a suspend until the mode is written again.
+    fn woke(&mut self) {
+        if !self.c.mode_saved() {
+            // a dead connection shows up in `keepalive`
+            let _ = enter_direct(&mut self.conn.lock().unwrap(), self.index, &self.c);
         }
-        let _ = s.set_nonblocking(false);
-        Ok(())
+    }
+
+    /// How a restarted server gets noticed while nothing is written.
+    fn keepalive(&mut self) -> io::Result<()> {
+        drain(&mut self.conn.lock().unwrap())
     }
 }
 
@@ -238,18 +298,66 @@ mod tests {
     }
 
     #[test]
+    fn mode_goes_out_again_after_a_suspend_unless_stored() {
+        // flags as OpenRGB reports them for an RTX 4060 and a Redragon K582
+        for (flags, sent) in [(0x130u32, true), (0x230, false)] {
+            let mut mode = Vec::new();
+            s(&mut mode, "Direct");
+            mode.extend_from_slice(&1u32.to_le_bytes());
+            mode.extend_from_slice(&flags.to_le_bytes());
+            mode.extend_from_slice(&[0u8; 28 + 2]);
+            let c = Controller { kind: 2, name: "x".into(), serial: String::new(), location: String::new(), zones: Vec::new(), custom: Some((0, mode)) };
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let conn = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = server.accept().unwrap();
+            let mut b = Bridged { conn: Arc::new(Mutex::new(conn)), index: 3, c };
+            b.woke();
+            let expected = b.c.mode_packet().unwrap();
+            drop(b);
+            let mut got = Vec::new();
+            peer.read_to_end(&mut got).unwrap();
+            assert_eq!(!got.is_empty(), sent);
+            if sent {
+                assert_eq!(got[8..12], SET_CUSTOM_MODE.to_le_bytes());
+                assert_eq!(got[24..28], UPDATE_MODE.to_le_bytes());
+                assert_eq!(got[32..], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn notices_a_closed_server() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut s = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = server.accept().unwrap();
+        assert!(drain(&mut s).is_ok());
+        peer.write_all(b"notification").unwrap();
+        assert!(drain(&mut s).is_ok());
+        drop(peer);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(drain(&mut s).is_err());
+    }
+
+    #[test]
     fn parses_protocol_0() {
         let mut b = vec![0u8; 4];
         b.extend_from_slice(&1u32.to_le_bytes());
         for v in ["Corsair Vengeance RGB", "desc", "1.0", "", "I2C: /dev/i2c-1, address 0x58"] {
             s(&mut b, v);
         }
-        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes());
         b.extend_from_slice(&0u32.to_le_bytes());
-        s(&mut b, "Direct");
-        b.extend_from_slice(&[0u8; 36]);
-        b.extend_from_slice(&1u16.to_le_bytes());
-        b.extend_from_slice(&[1, 2, 3, 0]);
+        let mut direct = Vec::new();
+        for m in ["Static", "Direct", "Breathing"] {
+            let start = b.len();
+            s(&mut b, m);
+            b.extend_from_slice(&[0u8; 36]);
+            b.extend_from_slice(&1u16.to_le_bytes());
+            b.extend_from_slice(&[1, 2, 3, 0]);
+            if m == "Direct" {
+                direct = b[start..].to_vec();
+            }
+        }
         b.extend_from_slice(&1u16.to_le_bytes());
         s(&mut b, "DRAM");
         b.extend_from_slice(&1u32.to_le_bytes());
@@ -261,5 +369,9 @@ mod tests {
         assert_eq!(c.name, "Corsair Vengeance RGB");
         assert_eq!(c.zones, vec![("DRAM".to_owned(), 1, 10)]);
         assert!(c.location.contains("i2c-1"));
+        let p = c.mode_packet().unwrap();
+        assert_eq!(p[..4], (p.len() as u32).to_le_bytes());
+        assert_eq!(p[4..8], 1u32.to_le_bytes());
+        assert_eq!(p[8..], direct);
     }
 }
